@@ -9,7 +9,8 @@ daily cap and that the config flag defaults ON.
 
 import random
 import sys
-from datetime import date, datetime, timezone
+import time
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -432,3 +433,135 @@ def test_missing_verdict_reason_is_neutral():
     assert all(plan["skipped"][s] == runner.NEWS_VERDICT_MISSING_REASON
                for s in opens)
     assert plan["skipped"]["AAA"] != news_filter.REASON_SEC
+
+
+
+class _LiveClock:
+    """The deadline clock `_run_real` must hand the filter.
+
+    Unpinned: 09:25:00 ET until the first 0.4s of the pass has gone by,
+    then 09:27 (past 09:26). Live, each SEC read takes ~1.8s, so the
+    deadline fires a name or two in, and every later check re-reads the
+    clock. A frozen snapshot cannot do that. Pinned: every read is the pin
+    (the injected FIXED clock case).
+    """
+
+    WINDOW_S = 0.4
+
+    def __init__(self):
+        self.pin = None
+        self.t0 = time.monotonic()
+
+    def __call__(self):
+        if self.pin is not None:
+            return self.pin
+        return et(2026, 11, 3, 9, 25) if \
+            time.monotonic() - self.t0 < self.WINDOW_S else \
+            et(2026, 11, 3, 9, 27)
+
+
+class _AnnouncingSec(FakeSec):
+    """FakeSec with no network, but the FIRST per-CIK read WAITS ~0.5s.
+
+    Live, the SEC leg costs ~1.8s per name; that real passage of time is
+    what lets a LIVE deadline clock cross 09:26 mid-pass.
+    """
+
+    WAIT_S = 0.5
+
+    def filings_recent(self, cik):
+        if not getattr(self, "waited", False):
+            self.waited = True
+            time.sleep(self.WAIT_S)
+        return super().filings_recent(cik)
+
+
+def _run_real_args(monkeypatch, opens, live):
+    class _Client:
+        base = "http://paper.invalid"
+
+        def get(self, url, params=None):
+            return [{"date": "2026-11-02", "open": "09:30", "close": "16:00"},
+                    {"date": "2026-11-03", "open": "09:30", "close": "16:00"}]
+
+        def account(self):
+            return {"equity": 100_000.0, "buying_power": 100_000.0}
+
+    def _fake_build(args, state, client, now, session=None):
+        mi = _inputs(opens)
+        return runner.RealMorningInputs(
+            day=mi.day, trading_days=mi.trading_days,
+            universe=mi.universe, prior_close=mi.prior_close,
+            expected_open=mi.expected_open,
+            expected_open_all=mi.all_expected_opens,
+            earnings=mi.earnings, eligible_clean=mi.eligible_clean,
+            vols=mi.vols, atr14={s: 2.0 for s in mi.universe},
+            equity=mi.equity, buying_power=mi.buying_power)
+
+    def _fake_live(state, now):
+        def _filt(syms, day, td, clock=None):
+            # `clock` is what the runner passed as `news_now`. A live clock
+            # advances past 09:26 mid-pass; a frozen timestamp cannot, so
+            # the deadline never fires.
+            return news_filter.filter_candidates(
+                list(syms), day, td, FakeSec({}), analyst_fetch=_no_analyst,
+                clock=clock)
+        return _filt
+
+    args = runner.build_parser().parse_args(["--day", "2026-11-03"])
+    monkeypatch.setattr(runner.broker_mod, "make_client",
+                        lambda *a, **k: _Client())
+    monkeypatch.setattr(runner, "_market_calendar", lambda client: {
+        "2026-11-02": {"open": "09:30", "close": "16:00"},
+        "2026-11-03": {"open": "09:30", "close": "16:00"}})
+    monkeypatch.setattr(runner, "_build_real_morning", _fake_build)
+    real_live = runner._live_news_filter
+
+    def _spy_live(state, now):
+        # the REAL filter; only its two source legs are replaced (never the
+        # network) and its SEC client keeps the real short pacing delay.
+        monkeypatch.setattr(news_filter, "yf_analyst_rows", lambda sym: [])
+        monkeypatch.setattr(news_filter, "SecClient",
+                            lambda *a, **k: _AnnouncingSec())
+        return real_live(StateStore(), now)      # real state dir for the cache
+
+    monkeypatch.setattr(runner, "_live_news_filter", _spy_live)
+    monkeypatch.setattr(runner.rules, "etc_now",
+                        lambda: et(2026, 11, 3, 9, 20))
+    monkeypatch.setattr(runner, "_now",
+                        lambda now=None: (now if now is not None
+                                          else live()))
+    monkeypatch.setattr(runner, "log_event", lambda *a, **k: None)
+    monkeypatch.delenv(runner.SKIP_OVERNIGHT_NEWS_ENV, raising=False)
+    return args
+
+
+def test_run_real_news_now_is_a_live_clock(monkeypatch):
+    # Wiring: _run_real (now=None) must hand plan_morning a LIVE clock, not
+    # a frozen snapshot, so the 09:26 ET deadline fires mid-pass.
+    opens = {"AAA": 80.0, "BBB": 85.0, "CCC": 87.0}
+    live = _LiveClock()
+    args = _run_real_args(monkeypatch, opens, live)
+    plans = []
+    real_plan = runner.plan_morning
+
+    def _capture(*a, **k):
+        plans.append(real_plan(*a, **k))
+        return plans[-1]
+
+    monkeypatch.setattr(runner, "plan_morning", _capture)
+    rc = runner._run_real(args, "morning", StateStore(), None, execute=False)
+    assert rc == 0 and plans, "real-run path did not plan"
+    plan = plans[0]
+    assert "AAA" in {o.symbol for o in plan["buys"]}, plan["skipped"]
+    for sym in ("BBB", "CCC"):
+        assert plan["skipped"].get(sym) == \
+            news_filter.REASON_UNREADABLE_DEADLINE, plan["skipped"]
+
+    # the injected FIXED clock still works: pinned at 09:25 -> no deadline.
+    live.pin = et(2026, 11, 3, 9, 25)
+    live.t0 = time.monotonic()
+    frozen = runner.plan_morning(
+        StateStore(), _inputs(opens), rng=random.Random(1),
+        news_filter=runner._live_news_filter(None, None), news_now=live.pin)
+    assert {o.symbol for o in frozen["buys"]} == {"AAA", "BBB", "CCC"}

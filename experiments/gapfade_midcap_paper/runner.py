@@ -21,6 +21,7 @@ Morning output outside that window is refused unless --ignore-window.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import random
@@ -391,16 +392,24 @@ def _call_news_filter(news_filter, symbols, day, trading_days, news_now):
     """Call the filter, forwarding the deadline clock when it accepts one.
 
     The live filter takes a `clock` kwarg; simple test doubles take only
-    ``(symbols, day, trading_days)`` -- try with the clock, then without.
+    ``(symbols, day, trading_days)``. The kwarg is detected up front from
+    the signature (never by catching a TypeError raised INSIDE the filter).
+    A callable ``news_now`` is called so the filter reads the LIVE clock
+    on every check; a fixed datetime is forwarded as a frozen pin.
     """
-    if news_now is not None:
-        try:
-            return news_filter(symbols, day, trading_days,
-                               clock=lambda: news_now)
-        except TypeError as exc:
-            if "clock" not in str(exc):
-                raise
-    return news_filter(symbols, day, trading_days)
+    try:
+        accepts_clock = "clock" in inspect.signature(news_filter).parameters
+    except (TypeError, ValueError):
+        accepts_clock = False
+    if not accepts_clock:
+        return news_filter(symbols, day, trading_days)
+    if news_now is None:
+        clock = lambda: _now(None)               # noqa: E731 live clock
+    elif callable(news_now):
+        clock = news_now
+    else:
+        clock = lambda: news_now                 # noqa: E731 fixed pin
+    return news_filter(symbols, day, trading_days, clock=clock)
 
 
 def _sell_order(pos: rules.Position, reason: str,
@@ -1213,7 +1222,9 @@ def _run_real(args, pass_name, state, now, execute: bool) -> int:
                       news_filter="off")
         plan = plan_morning(state, inp.as_signal_inputs(), now=now, rng=rng,
                             size_fraction=args.size_fraction,
-                            news_filter=news_filter, news_now=_now(now))
+                            news_filter=news_filter,
+                            news_now=(_now(now) if now is not None
+                                      else None))
         plan["reason_by_coid"] = {
             o.client_order_id: o.reason for o in plan["buys"]}
         for sh in plan["shadows"]:
