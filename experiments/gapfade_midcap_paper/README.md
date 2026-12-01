@@ -54,6 +54,7 @@ only.
 | `rules.py` | Pure, I/O-free decision functions: gap filter, earnings skip, ranking/caps/sizing, exits + priority, ATR14 stop, shadow selection, costs, ET windows. |
 | `guards.py` | Paper-only guard: `TRADING_BOT_PAPER_ONLY=1`, URL hard-locked to `https://paper-api.alpaca.markets`, kill-switch file, exit code 2. |
 | `runner.py` | CLI. `--dry-run` is the DEFAULT (prints candidates, intended OPG buys/sells and shadows; zero orders). `--execute` is guarded. |
+| `news_filter.py` | GFNEWS-002 no-overnight-news entry filter (SEC EDGAR + Yahoo analyst actions, fail closed). |
 | `state.py` | Small JSON state store under `/root/trading-data/gapfade-midcap-paper/` (override `GAPFADE_MIDCAP_STATE_DIR` or `--state-dir`). Never the live DB. |
 | `broker.py` | Part-2 boundary: `MarketData` / `Broker` protocols; part-1 stubs raise `NotWired`. |
 
@@ -135,6 +136,7 @@ is never opened by this experiment.
 | Prior close, expected open (~09:20 ET) | live: Alpaca PAPER snapshot — `GET /v2/stocks/snapshots?feed=iex`, batched 200 symbols/request (`alpaca.snapshot_prices`, mapped in `marketdata.py`; `latestTrade.p`, then `minuteBar.c`); offline: inputs JSON `prior_close`, `expected_open`, `all_expected_opens` | a pre-market print is only a reference, never a fill |
 | Official bars, ATR14 | Alpaca PAPER daily bars (`official_bar`, `true_ranges`) | ATR14 as of t−1; exits judged on official bars only |
 | Earnings (t−1, t, t+1) | live: Yahoo Finance via `yfinance` (`earnings.py`, cached, refreshed ~daily); offline: inputs JSON `earnings` | no coverage ⇒ skip (fail closed) |
+| Overnight news (GFNEWS-002) | `news_filter.py`: SEC EDGAR `company_tickers.json` (cached) + `data.sec.gov/submissions/CIK{cik:010d}.json` (`filings.recent` only) and yfinance `upgrades_downgrades`; offline: not applied (inputs JSON has no news) | window = prior TRADING day 16:00 ET → 09:30 ET on the entry day (both ends in); routine forms 3/4/5/144/13F* are not news; analyst `down`/`lowers` only |
 | Volatility quintiles | live: Alpaca PAPER closes; offline: inputs JSON `vols` (60-day close-to-close) | vol-matched shadow: same quintile, nearest rank when empty |
 | Trades, shadows, fills | this trial's `state.json` (`/root/trading-data/gapfade-midcap-paper/`, override `GAPFADE_MIDCAP_STATE_DIR` or `--state-dir`) | `closed[]`, `shadows[]`, `intents[]`, `early_stops[]` |
 
@@ -147,6 +149,76 @@ shadow. Cost is per side: `--cost-bps` (default 27, the research used 10).
 python experiments/gapfade_midcap_paper/report_pnl.py            # 27 bps/side
 python experiments/gapfade_midcap_paper/report_pnl.py --cost-bps 10 --json
 ```
+
+## No-overnight-news entry filter (GFNEWS-002)
+
+The frozen research rule also requires that a gap-down candidate has **no
+overnight news**. `news_filter.py` enforces it in `runner.plan_morning` at
+step **2b** — after the earnings skip and **before** `rules.rank_candidates`,
+so a skipped name never occupies a slot. The check is **gap-gated**: only
+candidates whose gap passes `rules.is_gap_signal` (the same 4% gate
+`rules.rank_candidates` applies) are sent to the news filter; non-gappers pass
+through untouched and are dropped by ranking as `no_signal`.
+
+**Overnight window.** A candidate for entry session day `e` is NEWS (skipped)
+when it happened inside
+
+```
+[16:00 ET on the prior TRADING day  e-1 ,  09:30 ET on  e]      (both ends inclusive)
+```
+
+Monday's window therefore starts 16:00 ET on the preceding Friday.
+
+**What counts as news.**
+
+* **SEC EDGAR** — any issuer filing in `filings.recent` whose
+  `acceptanceDateTime` falls in the window, except the routine forms in
+  `EXCLUDED_FORMS` (`3`, `4`, `5`, `144`, their `/A` variants, and `13F*`).
+* **Yahoo analyst actions** (`upgrades_downgrades`) — a downgrade
+  (`Action == "down"`) or a lower price target
+  (`priceTargetAction == "lowers"`) dated in the window.
+
+**Fail-closed policy.** This filter can only *tighten* entries — it never
+relaxes a BUY threshold. If a source cannot be **read** for a candidate
+(HTTP/transport error, timeout, non-200, bad JSON, yfinance exception) the
+name is **skipped** with `news_source_unreadable_sec` /
+`news_source_unreadable_analyst`; an unreadable CIK map skips every name that
+needs it (`news_source_unreadable_cik_map`). Three further fail-closed
+reasons apply at the pass level:
+
+* **Overall deadline.** Once the ET clock reaches
+  `NEWS_CHECK_DEADLINE_ET` (09:26), the news check stops and every remaining
+  unchecked candidate is skipped as `news_source_unreadable_deadline`.
+* **Unexpected error.** The `news_filter` call is wrapped in
+  `try/except Exception`; any unexpected error skips **all** new gap-fade
+  entries for that pass as `news_source_unreadable_error` (logged). Exit
+  sells are still planned, and `plan_morning` never crashes because of the
+  filter.
+* **Missing verdict.** A candidate with no per-symbol verdict is skipped as
+  `news_verdict_missing`.
+
+A source that *was* read and has no row for the name (no CIK mapping, or an
+empty `upgrades_downgrades`) means NO-NEWS per the research rule — the name is
+allowed.
+
+**Config flag.** On by default. `GAPFADE_SKIP_OVERNIGHT_NEWS=0` (or
+`--no-skip-overnight-news`) restores earnings-only behaviour; `=1` (or
+`--skip-overnight-news`) forces it on. An unrecognised env value stays ON
+(the filter can only tighten). Each pass logs `news_filter=on|off` once and the
+morning event lists skipped symbols with their reason.
+
+```bash
+# default: filter ON
+python experiments/gapfade_midcap_paper/runner.py --dry-run
+# explicitly off (earnings-only), dry run
+GAPFADE_SKIP_OVERNIGHT_NEWS=0 python experiments/gapfade_midcap_paper/runner.py --dry-run
+```
+
+**Known limits.** The SEC leg is fast and reliable; the yfinance analyst leg
+queries live at ~09:20 ET and may be slow or rate-limited — a failure there is
+treated as unreadable and fails closed (the name is skipped). The yfinance leg
+is also bounded per call: `YF_CALL_TIMEOUT_S = 20` s (daemon thread + join; a
+timeout counts as unreadable).
 
 ## Dry run and refresh
 

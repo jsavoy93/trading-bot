@@ -58,6 +58,8 @@ trading-bot/
 ├── docs/                        # Documentation
 │   ├── MIGRATION_GUIDE.md       # Database setup guide
 │   └── API_DOCUMENTATION.md     # API reference
+├── experiments/                 # Paper-only experiments (separate state, no live DB)
+│   └── gapfade_midcap_paper/    # GAPFADE paper trial; news_filter.py = no-overnight-news filter
 ├── legacy/                      # Legacy code (archived)
 ├── main.py                      # Main entry point
 ├── requirements.txt             # Python dependencies

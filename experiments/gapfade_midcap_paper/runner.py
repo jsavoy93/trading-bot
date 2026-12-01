@@ -21,7 +21,9 @@ Morning output outside that window is refused unless --ignore-window.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import os
 import random
 import sys
 from dataclasses import dataclass, field
@@ -36,6 +38,28 @@ from experiments.gapfade_midcap_paper import guards, rules  # noqa: E402
 from experiments.gapfade_midcap_paper.state import StateStore  # noqa: E402
 
 EXIT_NOT_WIRED = 3
+
+# GFNEWS-002: no-overnight-news entry filter. DEFAULT ON (missing env var
+# means ON). OFF restores the pre-GFNEWS behaviour (earnings filter only).
+SKIP_OVERNIGHT_NEWS_ENV = "GAPFADE_SKIP_OVERNIGHT_NEWS"
+# GFNEWS-002 review fixes: per-symbol reason when the filter returned NO
+# verdict for a candidate (still skipped), and the pass-wide reason when the
+# filter itself raised (all new gap-fade entries skipped, exits planned).
+NEWS_VERDICT_MISSING_REASON = "news_verdict_missing"
+NEWS_SOURCE_UNREADABLE_ERROR_REASON = "news_source_unreadable_error"
+
+
+def skip_overnight_news_enabled(override=None) -> bool:
+    """True when the GFNEWS-002 filter is on (default ON)."""
+    if override is not None:
+        return bool(override)
+    raw = str(os.environ.get(SKIP_OVERNIGHT_NEWS_ENV, "")).strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    # unrecognised value: stay on (the filter can only tighten entries)
+    return True
 
 
 # --- injected inputs (part 2 supplies these from Alpaca PAPER) -----------
@@ -173,9 +197,25 @@ def open_notional(state: StateStore,
 def plan_morning(state: StateStore, inp: MorningInputs,
                  now=None, rng: random.Random | None = None,
                  size_fraction: float = rules.DEFAULT_SIZE_FRACTION,
+                 news_filter=None, news_now=None,
                  ) -> dict:
     """Return {'sells': [...], 'buys': [...], 'shadows': [...],
-    'candidates': [...], 'skipped': {...}} — pure w.r.t. orders."""
+    'candidates': [...], 'skipped': {...}} — pure w.r.t. orders.
+
+    `news_filter` (GFNEWS-002, optional): a callable
+    ``f(symbols, day, trading_days) -> (allowed, {sym: NewsVerdict})`` run
+    AFTER the earnings filter and BEFORE ranking / the daily cap. When it
+    is None the filter is off (behaviour identical to pre-GFNEWS main).
+    It can only REMOVE candidates: thresholds, sizing and caps are
+    untouched.
+
+    Only candidates whose gap passes the SAME 4% gate ranking uses
+    (``rules.is_gap_signal``) are sent to the filter; non-gappers pass
+    through untouched (ranking drops them as ``no_signal``). A filter that
+    raises is fail-closed for this pass: every new gap-fade entry is
+    skipped as ``news_source_unreadable_error`` and exits are still
+    planned. ``news_now`` (aware ET datetime) is forwarded as the filter's
+    deadline clock."""
     day = rules.parse_date(inp.day)
     pos_map = {}
     for s, rec in state.positions().items():
@@ -232,6 +272,57 @@ def plan_morning(state: StateStore, inp: MorningInputs,
             skip_reason_by_sym[sym] = "earnings"
             continue
         candidates.append(rules.Candidate(sym, pc, eo))
+
+    # 2b. GFNEWS-002 no-overnight-news filter: skip, THEN rank (so the
+    #     daily slots go to the remaining no-news names with the most
+    #     negative gaps). Fail-closed reasons come back per symbol.
+    #     A review fix: ONLY names whose gap already passes the 4% gate
+    #     (rules.is_gap_signal, the same gate rank_candidates applies) are
+    #     sent to the filter -- the rest are dropped by ranking anyway.
+    news_skip: dict[str, str] = {}
+    news_evidence: dict[str, dict] = {}
+    if news_filter is not None and candidates:
+        gappers: list[rules.Candidate] = []
+        for c in candidates:
+            try:
+                gap = c.gap
+            except (rules.RuleError, TypeError, ValueError):
+                skip_reason_by_sym[c.symbol] = "bad_price"
+                continue
+            if rules.is_gap_signal(gap):
+                gappers.append(c)
+            # non-gappers stay in `candidates` untouched; ranking drops them.
+        if gappers:
+            failed = False
+            try:
+                allowed, skipped_news = _call_news_filter(
+                    news_filter, [c.symbol for c in gappers], day,
+                    inp.trading_days, news_now)
+                skipped_news = skipped_news or {}
+            except Exception as exc:      # never crash the morning pass
+                print(f"morning: GFNEWS-002 news filter raised "
+                      f"({type(exc).__name__}: {exc}); skipping ALL new "
+                      "gap-fade entries this pass (fail closed); exits "
+                      "still planned", file=sys.stderr)
+                failed = True
+                allowed, skipped_news = [], {}
+            allowed_up = {s.upper() for s in allowed}
+            for c in gappers:
+                if c.symbol.upper() in allowed_up:
+                    continue
+                if failed:
+                    news_skip[c.symbol] = \
+                        NEWS_SOURCE_UNREADABLE_ERROR_REASON
+                    continue
+                v = skipped_news.get(c.symbol)
+                news_skip[c.symbol] = getattr(v, "reason", None) or \
+                    NEWS_VERDICT_MISSING_REASON
+                if getattr(v, "evidence", None):
+                    news_evidence[c.symbol] = v.evidence
+            candidates = [c for c in candidates
+                          if c not in gappers
+                          or c.symbol.upper() in allowed_up]
+            skip_reason_by_sym.update(news_skip)
 
     exiting = {o.symbol for o in sells}
     # a symbol sold today may be re-entered only on a LATER day
@@ -292,7 +383,33 @@ def plan_morning(state: StateStore, inp: MorningInputs,
 
     return {"day": day.isoformat(), "sells": sells, "buys": buys,
             "shadows": shadows, "candidates": candidates,
-            "skipped": decision.skipped, "dropped_shadows": dropped}
+            "skipped": decision.skipped, "dropped_shadows": dropped,
+            "news_filter_on": news_filter is not None,
+            "news_evidence": news_evidence}
+
+
+def _call_news_filter(news_filter, symbols, day, trading_days, news_now):
+    """Call the filter, forwarding the deadline clock when it accepts one.
+
+    The live filter takes a `clock` kwarg; simple test doubles take only
+    ``(symbols, day, trading_days)``. The kwarg is detected up front from
+    the signature (never by catching a TypeError raised INSIDE the filter).
+    A callable ``news_now`` is called so the filter reads the LIVE clock
+    on every check; a fixed datetime is forwarded as a frozen pin.
+    """
+    try:
+        accepts_clock = "clock" in inspect.signature(news_filter).parameters
+    except (TypeError, ValueError):
+        accepts_clock = False
+    if not accepts_clock:
+        return news_filter(symbols, day, trading_days)
+    if news_now is None:
+        clock = lambda: _now(None)               # noqa: E731 live clock
+    elif callable(news_now):
+        clock = news_now
+    else:
+        clock = lambda: news_now                 # noqa: E731 fixed pin
+    return news_filter(symbols, day, trading_days, clock=clock)
 
 
 def _sell_order(pos: rules.Position, reason: str,
@@ -801,6 +918,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "(offline/dry-run use; live data comes from Alpaca)")
     p.add_argument("--size-fraction", type=float,
                    default=rules.DEFAULT_SIZE_FRACTION)
+    p.add_argument("--skip-overnight-news", dest="skip_overnight_news",
+                   default=None, action=argparse.BooleanOptionalAction,
+                   help="GFNEWS-002 no-overnight-news entry filter "
+                        "(SEC EDGAR + Yahoo analyst actions). DEFAULT ON; "
+                        "env GAPFADE_SKIP_OVERNIGHT_NEWS=0/1 also sets it; "
+                        "--no-skip-overnight-news restores earnings-only "
+                        "behaviour")
     p.add_argument("--seed", type=int, default=None,
                    help="RNG seed for deterministic shadow picks")
     p.add_argument("--ignore-window", action="store_true",
@@ -1040,6 +1164,23 @@ def _build_real_after_close(args, state, client, now) -> RealAfterCloseInputs:
         prior_close=data.prior_close(day), _data=data)
 
 
+def _live_news_filter(state: StateStore, now):
+    """GFNEWS-002 live filter: SEC EDGAR (cached CIK map) + yfinance
+    analyst actions. Never raises for a per-name source failure: the
+    filter itself fails closed per candidate."""
+    from experiments.gapfade_midcap_paper import news_filter as news_mod
+    sec = news_mod.SecClient(Path(state.dir) / "cache")
+    analyst = news_mod.yf_analyst_rows
+
+    def _filter(symbols, day, trading_days, clock=None):
+        return news_mod.filter_candidates(
+            list(symbols), day, trading_days, sec, analyst_fetch=analyst,
+            clock=clock or (lambda: _now(None)),
+            deadline=news_mod.NEWS_CHECK_DEADLINE_ET)
+
+    return _filter
+
+
 def _run_real(args, pass_name, state, now, execute: bool) -> int:
     # MARKET DATA ONLY: a live dry run needs PAPER credentials but not
     # TRADING_BOT_PAPER_ONLY. Orders go through make_broker(), which always
@@ -1067,8 +1208,23 @@ def _run_real(args, pass_name, state, now, execute: bool) -> int:
             print(f"morning: past the 09:28 ET deadline ({now_et.isoformat()}"
                   "); refusing to submit", file=sys.stderr)
             return guards.EXIT_GUARD_FAILED
+        filter_on = skip_overnight_news_enabled(
+            getattr(args, "skip_overnight_news", None))
+        news_filter = None
+        if filter_on:
+            news_filter = _live_news_filter(state, _now(now))
+            log_event(state, "morning", inp.day, _now(now).isoformat(),
+                      news_filter="on")
+        else:
+            print("morning: GFNEWS-002 no-overnight-news filter OFF "
+                  "(earnings filter only)", file=sys.stderr)
+            log_event(state, "morning", inp.day, _now(now).isoformat(),
+                      news_filter="off")
         plan = plan_morning(state, inp.as_signal_inputs(), now=now, rng=rng,
-                            size_fraction=args.size_fraction)
+                            size_fraction=args.size_fraction,
+                            news_filter=news_filter,
+                            news_now=(_now(now) if now is not None
+                                      else None))
         plan["reason_by_coid"] = {
             o.client_order_id: o.reason for o in plan["buys"]}
         for sh in plan["shadows"]:
@@ -1103,6 +1259,8 @@ def _run_real(args, pass_name, state, now, execute: bool) -> int:
         log_event(state, "morning", plan["day"], _now(now).isoformat(),
                   submitted=n, sells=len(plan["sells"]),
                   buys=len(plan["buys"]), shadows=len(plan["shadows"]),
+                  news_filter_on=bool(plan.get("news_filter_on")),
+                  skipped=plan.get("skipped", {}),
                   dropped_shadows=plan.get("dropped_shadows", []))
         print(f"morning: submitted {n} OPG order(s); state saved")
         return 0

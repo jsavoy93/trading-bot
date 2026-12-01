@@ -180,6 +180,25 @@ short; link files, not paragraphs.
   close stop / 3-day cap exits, two shadow trades per entry). PAPER only;
   labels `gf_mid-*`; state under /root/trading-data/gapfade-midcap-paper.
   `rules.py` (pure decisions), `guards.py` (paper guard, exit 2),
+  `news_filter.py` (GFNEWS-002 no-overnight-news entry filter: SEC
+  EDGAR `filings.recent` minus EXCLUDED_FORMS 3/4/5/144/13F*, plus
+  yfinance `upgrades_downgrades` down/lowers; window = prior TRADING
+  day 16:00 ET to 09:30 ET on the entry day, both ends in; fail
+  closed — unreadable source = skip the name; read-but-empty = allow;
+  wired in `runner.plan_morning` step 2b, AFTER earnings, BEFORE
+  `rules.rank_candidates`; gap-gated (only candidates passing
+  `rules.is_gap_signal`, the 4% gate `rank_candidates` uses, are checked;
+  non-gappers pass through untouched and drop as `no_signal`);
+  overall deadline `NEWS_CHECK_DEADLINE_ET` 09:26 ET — remaining
+  unchecked candidates skip as `news_source_unreadable_deadline`;
+  the filter call is try/except — any unexpected error skips all new
+  gap-fade entries for the pass as `news_source_unreadable_error` (exits
+  still planned; `plan_morning` never crashes on the filter); a missing
+  per-symbol verdict skips as `news_verdict_missing`; yfinance leg bounded
+  per call (`YF_CALL_TIMEOUT_S` 20 s, daemon thread + join, timeout =
+  unreadable); flag `GAPFADE_SKIP_OVERNIGHT_NEWS`
+  (default ON, `--no-skip-overnight-news` off); tests
+  `tests/test_gapfade_news_filter.py`),
   `runner.py` (CLI, dry run default), `state.py`, `broker.py` (part-2
   boundary, stubs), `report_pnl.py` (real vs both shadows PnL from this
   trial's state.json; `--cost-bps` per side, default 27), `early_stop.py`
