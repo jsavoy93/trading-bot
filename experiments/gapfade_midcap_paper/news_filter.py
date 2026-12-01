@@ -60,12 +60,24 @@ EXCLUDED_FORMS = frozenset({
 OPEN_ET = dtime(9, 30)           # session day e open (window end)
 NEWS_START_ET = dtime(16, 0)     # prior trading day close (window start)
 
+# GFNEWS-002 review fix: the whole morning news check must finish BEFORE the
+# 09:28 ET OPG submission deadline. Once the clock reaches this time every
+# still-unchecked candidate is unreadable -> skipped (fail closed).
+NEWS_CHECK_DEADLINE_ET = dtime(9, 26)
+REASON_UNREADABLE_DEADLINE = "news_source_unreadable_deadline"
+# One yfinance call must never hang the morning pass: bounded per-call time.
+YF_CALL_TIMEOUT_S = 20.0
+
 REASON_SEC = "overnight_news_sec"
 REASON_ANALYST = "overnight_news_analyst"
 REASON_BOTH = "overnight_news_sec_and_analyst"
 REASON_UNREADABLE_SEC = "news_source_unreadable_sec"
 REASON_UNREADABLE_ANALYST = "news_source_unreadable_analyst"
 REASON_UNREADABLE_CIK = "news_source_unreadable_cik_map"
+
+
+class _AnalystFetchTimeout(Exception):
+    """The analyst fetch exceeded its bounded per-call time."""
 
 
 class NewsSourceUnreadable(Exception):
@@ -296,10 +308,40 @@ class NewsVerdict:
     evidence: dict | None = None
 
 
+def _fetch_with_timeout(fetch, symbol: str,
+                        timeout_s: float = YF_CALL_TIMEOUT_S):
+    """Run one analyst fetch in a daemon thread; a hang => unreadable.
+
+    The worker thread is abandoned (daemon) so a stuck network call can
+    never block the morning pass past the deadline.
+    """
+    import threading
+    box: dict = {}
+
+    def _run():
+        try:
+            box["rows"] = fetch(symbol)
+        except BaseException as exc:          # surfaced to the caller
+            box["exc"] = exc
+
+    th = threading.Thread(target=_run, name=f"gfnews-yf-{symbol}",
+                          daemon=True)
+    th.start()
+    th.join(timeout_s)
+    if th.is_alive():
+        raise _AnalystFetchTimeout(
+            f"{symbol}: analyst fetch exceeded {timeout_s:g}s")
+    if "exc" in box:
+        raise box["exc"]
+    return box.get("rows")
+
+
 def evaluate_symbol(symbol: str, day: date, trading_days: list[date],
                     sec: SecClient, analyst_fetch=None,
                     cik_map_failed: bool = False,
-                    try_analyst: bool = True) -> NewsVerdict:
+                    try_analyst: bool = True,
+                    analyst_timeout_s: float = YF_CALL_TIMEOUT_S,
+                    ) -> NewsVerdict:
     """Run both legs for one candidate. Fail closed on unreadable sources.
 
     `cik_map_failed=True` means the shared CIK map fetch already failed
@@ -333,7 +375,8 @@ def evaluate_symbol(symbol: str, day: date, trading_days: list[date],
     if try_analyst:
         fetch = analyst_fetch or yf_analyst_rows
         try:
-            rows = fetch(sym.replace(".", "-"))
+            rows = _fetch_with_timeout(fetch, sym.replace(".", "-"),
+                                       timeout_s=analyst_timeout_s)
             if rows is None:
                 raise NewsSourceUnreadable("empty/None result")
             hit, ev = analyst_rows_are_news(list(rows), day, trading_days)
@@ -362,11 +405,19 @@ def evaluate_symbol(symbol: str, day: date, trading_days: list[date],
 def filter_candidates(candidates: list[str], day: date,
                       trading_days: list[date], sec: SecClient,
                       analyst_fetch=None, try_analyst: bool = True,
+                      clock=None,
+                      deadline: dtime = NEWS_CHECK_DEADLINE_ET,
+                      analyst_timeout_s: float = YF_CALL_TIMEOUT_S,
                       ) -> tuple[list[str], dict[str, NewsVerdict]]:
     """Split candidates into (allowed, {skipped_symbol: verdict}).
 
     Shares one CIK map load; a map failure marks every name that needs it
     unreadable (fail closed) without N redundant fetches.
+
+    `clock` (optional, callable -> aware datetime in ET) bounds the whole
+    check: once the clock reaches `deadline` (default 09:26 ET) every
+    still-unchecked candidate is skipped as
+    ``news_source_unreadable_deadline`` (fail closed).
     """
     cik_map_failed = False
     try:
@@ -379,10 +430,25 @@ def filter_candidates(candidates: list[str], day: date,
     skipped: dict[str, NewsVerdict] = {}
     allowed: list[str] = []
     for sym in candidates:
+        if clock is not None:
+            try:
+                now_et = clock()
+                reached = (now_et.hour, now_et.minute) >= \
+                    (deadline.hour, deadline.minute)
+            except Exception:                # unreadable clock: fail closed
+                reached = True
+            if reached:
+                print(f"news_filter: {sym}: news-check deadline reached; "
+                      "skipping remaining unchecked candidates "
+                      "(fail closed)", file=__import__("sys").stderr)
+                skipped[sym] = NewsVerdict(True, REASON_UNREADABLE_DEADLINE,
+                                           None)
+                continue
         v = evaluate_symbol(sym, day, trading_days, sec,
                             analyst_fetch=analyst_fetch,
                             cik_map_failed=cik_map_failed,
-                            try_analyst=try_analyst)
+                            try_analyst=try_analyst,
+                            analyst_timeout_s=analyst_timeout_s)
         if v.is_news:
             skipped[sym] = v
         else:

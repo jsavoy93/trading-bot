@@ -288,3 +288,147 @@ def test_cli_flag_disables_filter(monkeypatch):
     args = runner.build_parser().parse_args([])
     assert args.skip_overnight_news is None
     assert runner.skip_overnight_news_enabled(args.skip_overnight_news) is True
+
+
+# --- GFNEWS-002 review fixes ---------------------------------------------
+# 1) only 4%-gate candidates reach the filter; 2) pass-wide deadline;
+# 3) filter raising never crashes plan_morning; 4) neutral missing-verdict
+# reason; 5) bounded analyst fetch.
+_GAP_PRIOR = 100.0
+
+
+def _gap_calls(opens, now_et=None, behaviours=None):
+    """Filter double that records the symbols it was asked about."""
+    seen = []
+
+    def _filt(syms, day, trading_days):
+        seen.extend(syms)
+        return list(syms), {}
+
+    return _filt, seen
+
+
+def test_non_gappers_never_reach_the_filter():
+    # AAA -10%, BBB -5% (both <= -4% gate), CCC -2%, DDD -1% (no signal)
+    opens = {"AAA": 90.0, "BBB": 95.0, "CCC": 98.0, "DDD": 99.0}
+    filt, seen = _gap_calls(opens)
+    plan = runner.plan_morning(StateStore(), _inputs(opens),
+                               rng=random.Random(1), news_filter=filt)
+    assert sorted(seen) == ["AAA", "BBB"]        # one filter call, gappers only
+    assert "CCC" not in seen and "DDD" not in seen
+    # non-gappers are still dropped by ranking, as before
+    assert plan["skipped"].get("CCC") == "no_signal"
+    assert plan["skipped"].get("DDD") == "no_signal"
+    # they pass the filter untouched: candidates kept, not news-skipped
+    assert {c.symbol for c in plan["candidates"]} >= {"CCC", "DDD"}
+
+
+def test_filter_only_called_when_a_gap_exists():
+    opens = {"CCC": 98.0, "DDD": 99.0}
+    filt, seen = _gap_calls(opens)
+    runner.plan_morning(StateStore(), _inputs(opens),
+                        rng=random.Random(1), news_filter=filt)
+    assert seen == []                             # no gappers -> no call
+
+
+def test_deadline_reached_skips_remaining_unchecked_candidates():
+    # Real filter_candidates + a fake clock: the first symbol is checked at
+    # 09:25 ET (allowed), the clock then reaches 09:26 ET and every REMAINING
+    # unchecked candidate is deadline-skipped (fail closed).
+    opens = {"AAA": 80.0, "BBB": 85.0, "CCC": 87.0}
+    calls = {"n": 0}
+
+    def _clock():
+        calls["n"] += 1
+        # filter_candidates calls clock() once per candidate, BEFORE its
+        # check: AAA is checked at 09:25, from BBB on the clock is 09:26.
+        return et(2026, 11, 3, 9, 25) if calls["n"] <= 1 \
+            else et(2026, 11, 3, 9, 26)
+
+    def filt(syms, day, td, clock=None):
+        return news_filter.filter_candidates(
+            list(syms), day, td, FakeSec({}), analyst_fetch=_no_analyst,
+            clock=_clock)
+    plan = runner.plan_morning(StateStore(), _inputs(opens),
+                               rng=random.Random(1), news_filter=filt,
+                               news_now=et(2026, 11, 3, 9, 25))
+    assert {o.symbol for o in plan["buys"]} == {"AAA"}   # checked in time
+    for sym in ("BBB", "CCC"):
+        assert plan["skipped"][sym] == \
+            news_filter.REASON_UNREADABLE_DEADLINE == \
+            "news_source_unreadable_deadline"
+
+
+def test_deadline_already_passed_skips_every_gapper():
+    opens = {"AAA": 80.0, "BBB": 85.0}
+    filt = lambda syms, day, td, clock=None: news_filter.filter_candidates(
+        list(syms), day, td, FakeSec({}), analyst_fetch=_no_analyst,
+        clock=clock or (lambda: et(2026, 11, 3, 9, 27)))
+    plan = runner.plan_morning(StateStore(), _inputs(opens),
+                               rng=random.Random(1), news_filter=filt,
+                               news_now=et(2026, 11, 3, 9, 27))
+    assert plan["buys"] == []
+    assert all(plan["skipped"][s] == "news_source_unreadable_deadline"
+               for s in opens)
+
+
+def test_yf_leg_timeout_is_unreadable():
+    def _hang(sym):
+        import time
+        time.sleep(2)
+
+    v = news_filter.evaluate_symbol("AAA", DAY, DAYS, FakeSec({}),
+                                    analyst_fetch=_hang, analyst_timeout_s=0.1)
+    assert v.is_news is True                     # fail closed
+    assert v.reason == news_filter.REASON_UNREADABLE_ANALYST
+
+
+def test_news_filter_raising_skips_entries_but_plans_exits():
+    opens = {"AAA": 90.0, "BBB": 92.0}
+    state = StateStore()
+    state.open_position({"symbol": "OLD", "entry_day": "2026-11-02",
+                         "entry_price": 95.5, "qty": 10, "stop_price": 90.0,
+                         "client_order_id": "gf_mid-OLD-buy-20261102-1"})
+    inp = _inputs(opens)
+    inp.universe = list(opens) + ["OLD"]
+    inp.prior_close["OLD"] = 100.0
+    inp.expected_open["OLD"] = 105.0             # profit at the open
+    inp.all_expected_opens["OLD"] = 105.0
+
+    def _boom(syms, day, td):
+        raise RuntimeError("filter exploded")
+
+    plan = runner.plan_morning(state, inp, rng=random.Random(1),
+                               news_filter=_boom)
+    assert plan["buys"] == []                    # no new gap-fade entries
+    assert [(o.symbol, o.reason) for o in plan["sells"]] == \
+        [("OLD", rules.PROFIT)]                  # exits still planned
+    for sym in opens:
+        assert plan["skipped"][sym] == "news_source_unreadable_error"
+
+
+def test_filter_raising_without_sell_still_returns_plan():
+    opens = {"AAA": 90.0}
+
+    def _boom(syms, day, td):
+        raise RuntimeError("filter exploded")
+
+    plan = runner.plan_morning(StateStore(), _inputs(opens),
+                               rng=random.Random(1), news_filter=_boom)
+    assert plan["buys"] == []
+    assert plan["sells"] == []
+    assert plan["skipped"]["AAA"] == "news_source_unreadable_error"
+
+
+def test_missing_verdict_reason_is_neutral():
+    opens = {"AAA": 90.0, "BBB": 92.0}
+
+    def _silent(syms, day, td):
+        return [], {}                            # no verdicts at all
+
+    plan = runner.plan_morning(StateStore(), _inputs(opens),
+                               rng=random.Random(1), news_filter=_silent)
+    assert plan["buys"] == []
+    assert all(plan["skipped"][s] == runner.NEWS_VERDICT_MISSING_REASON
+               for s in opens)
+    assert plan["skipped"]["AAA"] != news_filter.REASON_SEC
