@@ -155,7 +155,10 @@ python experiments/gapfade_midcap_paper/report_pnl.py --cost-bps 10 --json
 The frozen research rule also requires that a gap-down candidate has **no
 overnight news**. `news_filter.py` enforces it in `runner.plan_morning` at
 step **2b** — after the earnings skip and **before** `rules.rank_candidates`,
-so a skipped name never occupies a slot.
+so a skipped name never occupies a slot. The check is **gap-gated**: only
+candidates whose gap passes `rules.is_gap_signal` (the same 4% gate
+`rules.rank_candidates` applies) are sent to the news filter; non-gappers pass
+through untouched and are dropped by ranking as `no_signal`.
 
 **Overnight window.** A candidate for entry session day `e` is NEWS (skipped)
 when it happened inside
@@ -180,9 +183,23 @@ relaxes a BUY threshold. If a source cannot be **read** for a candidate
 (HTTP/transport error, timeout, non-200, bad JSON, yfinance exception) the
 name is **skipped** with `news_source_unreadable_sec` /
 `news_source_unreadable_analyst`; an unreadable CIK map skips every name that
-needs it (`news_source_unreadable_cik_map`). A source that *was* read and has
-no row for the name (no CIK mapping, or an empty `upgrades_downgrades`) means
-NO-NEWS per the research rule — the name is allowed.
+needs it (`news_source_unreadable_cik_map`). Three further fail-closed
+reasons apply at the pass level:
+
+* **Overall deadline.** Once the ET clock reaches
+  `NEWS_CHECK_DEADLINE_ET` (09:26), the news check stops and every remaining
+  unchecked candidate is skipped as `news_source_unreadable_deadline`.
+* **Unexpected error.** The `news_filter` call is wrapped in
+  `try/except Exception`; any unexpected error skips **all** new gap-fade
+  entries for that pass as `news_source_unreadable_error` (logged). Exit
+  sells are still planned, and `plan_morning` never crashes because of the
+  filter.
+* **Missing verdict.** A candidate with no per-symbol verdict is skipped as
+  `news_verdict_missing`.
+
+A source that *was* read and has no row for the name (no CIK mapping, or an
+empty `upgrades_downgrades`) means NO-NEWS per the research rule — the name is
+allowed.
 
 **Config flag.** On by default. `GAPFADE_SKIP_OVERNIGHT_NEWS=0` (or
 `--no-skip-overnight-news`) restores earnings-only behaviour; `=1` (or
@@ -199,7 +216,9 @@ GAPFADE_SKIP_OVERNIGHT_NEWS=0 python experiments/gapfade_midcap_paper/runner.py 
 
 **Known limits.** The SEC leg is fast and reliable; the yfinance analyst leg
 queries live at ~09:20 ET and may be slow or rate-limited — a failure there is
-treated as unreadable and fails closed (the name is skipped).
+treated as unreadable and fails closed (the name is skipped). The yfinance leg
+is also bounded per call: `YF_CALL_TIMEOUT_S = 20` s (daemon thread + join; a
+timeout counts as unreadable).
 
 ## Dry run and refresh
 
