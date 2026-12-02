@@ -62,6 +62,18 @@ def skip_overnight_news_enabled(override=None) -> bool:
     return True
 
 
+# GFCASH-BIL: park idle sleeve cash in BIL (T-bill ETF). DEFAULT OFF.
+# Unset / "" / "0" / "false" = today's behaviour exactly (no BIL orders,
+# no new event type, the pre-GFCASH-BIL code path).
+PARK_IDLE_IN_BIL_ENV = "GAPFADE_PARK_IDLE_IN_BIL"
+
+
+def park_idle_in_bil_enabled(override=None) -> bool:
+    """True only when GFCASH-BIL is explicitly switched ON (default OFF)."""
+    from experiments.gapfade_midcap_paper import bil as bil_mod
+    return bil_mod.park_idle_enabled(override)
+
+
 # --- injected inputs (part 2 supplies these from Alpaca PAPER) -----------
 @dataclass
 class MorningInputs:
@@ -76,6 +88,13 @@ class MorningInputs:
     vols: dict[str, float] = field(default_factory=dict)
     equity: float = 0.0
     buying_power: float = 0.0
+    # GFCASH-BIL (optional; None = the pre-GFCASH-BIL input, no parking).
+    # ``sleeve_cash`` is the sleeve's idle cash; when None the sleeve
+    # capital less the open exposure is used instead.
+    sleeve_cash: float | None = None
+    bil_shares_held: int = 0
+    bil_price: float | None = None
+    bil_reason: str | None = None      # 'repark' after settled exits
 
 
 @dataclass
@@ -103,6 +122,11 @@ class RealMorningInputs:
     equity: float = 0.0
     buying_power: float = 0.0
     sent_at: str | None = None
+    # GFCASH-BIL (None / 0 = no parking requested)
+    sleeve_cash: float | None = None
+    bil_shares_held: int = 0
+    bil_price: float | None = None
+    bil_reason: str | None = None
     _data: object = field(default=None, repr=False)
 
     def as_signal_inputs(self) -> MorningInputs:
@@ -117,7 +141,10 @@ class RealMorningInputs:
             all_expected_opens=dict(self.expected_open_all),
             earnings=self.earnings, eligible_clean=set(self.eligible_clean),
             vols=dict(self.vols), equity=self.equity,
-            buying_power=self.buying_power)
+            buying_power=self.buying_power,
+            sleeve_cash=self.sleeve_cash,
+            bil_shares_held=self.bil_shares_held,
+            bil_price=self.bil_price, bil_reason=self.bil_reason)
 
 
 @dataclass
