@@ -28,6 +28,8 @@ short; link files, not paragraphs.
   wins); sleeve market value is reported as `sleeve_mv` and is never part
   of `long_term_book_mv`. Flag OFF / missing state file => no sleeve
   verdicts, identical to main.
+  The state file is STALE (=> ignored) when `day` is missing/malformed or
+  older than 5 calendar days (America/New_York); `updated_at` is informational.
   `DEFAULT_SWING_ORDER_LABEL_PREFIXES` = `sl_short-` (C4), `rsi2-`
   (RSI(2)), `gf_mid-` (GAPFADE midcap). `normalize_swing_order_label_prefixes`
   widens a persisted value that exactly equals a superseded shipped default
@@ -224,6 +226,8 @@ short; link files, not paragraphs.
   `<GAPFADE_MIDCAP_STATE_DIR|/root/trading-data/gapfade-midcap-paper>/bil_sleeve_state.json`,
   atomic replace, never raises; consumed by the main bot's
   `allocation_policy`, see the SLEEVE verdict above);
+  payload always carries `day` (NY trading date) + `updated_at` (UTC);
+  readers ignore it after 5 calendar days.
   tests `tests/test_gapfade_bil.py` + `tests/test_gapfade_bil_fixes.py` +
   `tests/test_gfcash_bil_sleeve_classification.py`),
   after-close reconcile of BIL fills/partials into `kind="bil"` intents
