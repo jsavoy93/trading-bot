@@ -210,7 +210,9 @@ short; link files, not paragraphs.
   default 3; park target = sleeve idle cash - buffer, MOO sell funds buys
   first, re-park after exits; `kind="bil"` records never enter positions,
   the 3-name cap, exits, stops or P&L; every order logs `BIL_ORDER`;
-  tests `tests/test_gapfade_bil.py`),
+  tests `tests/test_gapfade_bil.py` + `tests/test_gapfade_bil_fixes.py`),
+  after-close reconcile of BIL fills/partials into `kind="bil"` intents
+  (`execute_after_close` step 4b, `summary["bil"]`),
   `runner.py` (CLI, dry run default), `state.py`, `broker.py` (part-2
   boundary, stubs), `report_pnl.py` (real vs both shadows PnL from this
   trial's state.json; `--cost-bps` per side, default 27), `early_stop.py`

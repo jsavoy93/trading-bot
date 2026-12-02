@@ -242,6 +242,18 @@ order is written to `events.log` as `BIL_ORDER` (side, shares, reason).
 Without a BIL quote at decision time the park/re-park is skipped (gap-fade
 trading is never blocked).
 
+After the close, the `after_close` pass reconciles every BIL order with the
+broker (`summary["bil"]`): the real filled qty / average price / status are
+recorded on the `kind="bil"` intent, so a partial fill is a smaller holding
+and a cancel is no holding; next morning's funding sale is capped at that
+broker/ledger qty. BIL is never recorded as a position, and the pass is
+idempotent (a recorded fill is left alone).
+
+Regression tests: `tests/test_gapfade_bil.py` (flag off/on behaviour) and
+`tests/test_gapfade_bil_fixes.py` (quote, submit isolation, partial-fill
+reconcile, real-cash floor, rerun idempotency), run with
+`/usr/bin/python3 -m pytest tests/test_gapfade_*.py -q`.
+
 ```bash
 # default: OFF (identical to pre-GFCASH-BIL)
 python experiments/gapfade_midcap_paper/runner.py --dry-run
