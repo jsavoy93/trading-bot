@@ -208,8 +208,8 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
     from_cap = sleeve_cash is None
     cash = (float(sleeve_cash) if not from_cap
             else max(0.0, float(buying_power or 0.0)))
-    cash = max(0.0, cash)
-    buffer = cash_buffer(cash, pct)
+    # negative = idle cash OWED (never clamped before the funding test)
+    buffer = cash_buffer(max(0.0, cash), pct)
     held = max(0, int(bil_shares_held or 0))
 
     def _ev(side, shares, reason, **extra):
@@ -296,7 +296,30 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                     "buy", 0, "park_no_quote" if held == 0 else
                     "repark_no_quote",
                     note="no BIL quote at decision time; park skipped")]}
-    target = _whole_floor(max(0.0, cash - buffer), price)
+    # ``sleeve_cash`` is the sleeve's IDLE cash, already NET of the BIL
+    # market value (runner: cap - exposure - held * price). The target is
+    # therefore the TOTAL holding: what is already parked plus what the
+    # freed idle cash can still buy. Treating ``cash`` as the whole target
+    # never re-parked after exits (209 held, $9,100 idle -> target 91 <
+    # held -> no order).
+    # A negative idle cash means settled gap-fade exits are still OWED
+    # cash: sell BIL to fund them (same path as a funding sale).
+    if cash < 0:
+        want = int(math.ceil((buffer - cash) / price - 1e-9))
+        qty = max(0, min(want, held))
+        if qty > 0:
+            return {"orders": [_bil_order("sell", qty, "funding", day,
+                                          price)],
+                    "buffer": buffer, "target_shares": 0, "cash": cash,
+                    "buy_total": 0.0, "cash_needed": -cash,
+                    "events": [_ev("sell", qty, "funding",
+                                   cash_needed=-cash)]}
+        return {"orders": [], "buffer": buffer, "target_shares": 0,
+                "cash": cash, "buy_total": 0.0, "cash_needed": -cash,
+                "events": [_ev("sell", 0, "funding",
+                               note="no BIL held to fund the shortfall")]}
+    idle = max(0.0, cash - buffer)
+    target = held + _whole_floor(idle, price)
     # sleeve capital only bounds the park when cash is NOT the sleeve's own
     # idle cash; inside sleeve cash the order loop below caps at cash.
     if sleeve_cash is None:

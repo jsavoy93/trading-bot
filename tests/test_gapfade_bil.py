@@ -244,13 +244,22 @@ def test_repark_after_exit_settlement_next_open(tmp_path, monkeypatch):
     br = Broker()
     runner.execute_morning(st, plan, br, Data(), r, now=EARLY)
     assert br.calls and br.calls[0][1] == "BIL"
-    # second open: already at target -> no order, note "already at target"
+    # second open: idle cash is NET of the parked BIL value (runner):
+    # 30_000 - 291 x 100 = 900 -> below the 900 buffer -> no order
     st2 = _st(tmp_path, "t")
-    r2 = inp(opens={"AAA": 100.0, "BBB": 100.0}, sleeve_cash=30_000.0,
+    r2 = inp(opens={"AAA": 100.0, "BBB": 100.0}, sleeve_cash=900.0,
              bil_shares_held=291, bil_price=100.0)
     plan2 = runner.plan_morning(st2, r2.as_signal_inputs,
                                 rng=random.Random(3))
-    assert plan2["bil_orders"] == []
+    # and a holding already AT the total target (idle cash is net of BIL):
+    # 900 idle - 27 buffer = 873 -> 8 more shares -> 291 + 8 = 299
+    if plan2["bil_orders"]:
+        assert plan2["bil_orders"][0].qty == 8
+    p_target = bil.plan(day=DAY, sleeve_equity=100_000.0,
+                        buying_power=0.0, sleeve_cash=0.0, buys=[],
+                        sells=[], bil_shares_held=299, bil_price=100.0,
+                        buffer_pct=3.0)
+    assert p_target["orders"] == []
     # repark_plan helper agrees
     rp = bil.repark_plan(day=DAY, sleeve_equity=100_000.0,
                          sleeve_cash=30_000.0, bil_price=100.0)

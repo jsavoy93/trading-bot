@@ -292,3 +292,52 @@ def test_rerun_bil_order_id_ignores_qty_and_dedupes(tmp_path, monkeypatch):
     runner.execute_morning(st, p2, br, Data(), r2, now=EARLY)
     bil_submits = [c for c in br.calls if c[1] == "BIL"]
     assert len(bil_submits) == 1
+
+
+# --- 6. re-park after exits: sleeve cash is NET of the BIL value --------
+def test_repark_after_exits_uses_net_idle_cash(tmp_path, monkeypatch):
+    """209 BIL held, no exposure, $9,100 idle -> re-park the rest.
+
+    ``sleeve_cash`` is the sleeve's idle cash ALREADY NET of the BIL market
+    value, so the park target is ``held + floor((idle - buffer) / price)``.
+    The pre-fix code treated the idle cash as the whole target (91 < 209)
+    and never re-parked. FAILS on 13b5a7b's plan().
+    """
+    monkeypatch.setenv("GAPFADE_PARK_IDLE_IN_BIL", "1")
+    r = _inp(opens={"AAA": 100.0, "BBB": 100.0}, sleeve_cash=9_100.0,
+             bil_shares_held=209, bil_price=100.0)
+    st = _st(tmp_path)
+    plan = runner.plan_morning(st, r.as_signal_inputs, rng=random.Random(3))
+    assert plan["buys"] == []
+    assert len(plan["bil_orders"]) == 1
+    o = plan["bil_orders"][0]
+    # buffer 3% of 9,100 = 273 -> floor(8,827 / 100) = 88 more shares
+    assert (o.side, o.qty, o.reason) == ("buy", 88, "repark")
+    # and the pure plan agrees: target = 209 + 88 = 297
+    p = bil.plan(day=DAY, sleeve_equity=100_000.0, buying_power=9_100.0,
+                 sleeve_cash=9_100.0, buys=[], sells=[],
+                 bil_shares_held=209, bil_price=100.0, buffer_pct=3.0)
+    assert p["target_shares"] == 297
+    assert p["orders"][0].qty == 88
+
+
+def test_negative_idle_cash_sells_bil_to_fund():
+    """Idle cash below zero (settled exits still owed cash) -> SELL BIL."""
+    p = bil.plan(day=DAY, sleeve_equity=100_000.0, buying_power=-500.0,
+                 sleeve_cash=-500.0, buys=[], sells=[],
+                 bil_shares_held=209, bil_price=100.0, buffer_pct=0.0)
+    assert len(p["orders"]) == 1
+    o = p["orders"][0]
+    assert (o.side, o.qty, o.symbol) == ("sell", 5, "BIL")
+    assert p["target_shares"] == 0
+    # capped by what is held
+    p2 = bil.plan(day=DAY, sleeve_equity=100_000.0, buying_power=-900.0,
+                  sleeve_cash=-900.0, buys=[], sells=[],
+                  bil_shares_held=3, bil_price=100.0, buffer_pct=0.0)
+    assert p2["orders"][0].qty == 3
+    # nothing held -> no order, explained
+    p3 = bil.plan(day=DAY, sleeve_equity=100_000.0, buying_power=-900.0,
+                  sleeve_cash=-900.0, buys=[], sells=[],
+                  bil_shares_held=0, bil_price=100.0, buffer_pct=0.0)
+    assert p3["orders"] == []
+    assert p3["events"][0]["note"] == "no BIL held to fund the shortfall"
