@@ -128,15 +128,31 @@ def _as_list(value) -> list:
         return []
 
 
-def bil_qty(intents) -> int:
-    """BIL shares bought minus sold over submitted ``kind='bil'`` records."""
+def bil_qty(intents, *, broker_held=None, prefix: str | None = None) -> int:
+    """BIL shares the sleeve actually holds.
+
+    Broker truth wins: ``broker_held`` (e.g. from ``client.position("BIL")``)
+    is returned as-is -- only the sleeve's own ``<prefix>bil-`` orders can
+    move BIL, so the broker position IS the sleeve holding. Without a broker
+    value the ledger is used, but rejected / never-submitted records are
+    ignored (a rejected order never bought a share).
+    """
+    if broker_held is not None:
+        try:
+            return max(0, int(broker_held))
+        except (TypeError, ValueError):
+            return 0
     qty = 0
     for rec in _as_list(intents):
         if not isinstance(rec, dict) or rec.get("kind") != BIL_KIND:
             continue
+        if not rec.get("submitted"):
+            continue                      # rejected / never sent
         side = str(rec.get("side", "")).lower()
+        filled = rec.get("fill_qty")
+        qty_raw = filled if filled not in (None, "") else rec.get("qty")
         try:
-            n = int(rec.get("qty") or 0)
+            n = int(qty_raw or 0)
         except (TypeError, ValueError):
             continue
         if side == "buy":
@@ -144,24 +160,6 @@ def bil_qty(intents) -> int:
         elif side == "sell":
             qty -= n
     return max(0, qty)
-
-
-def bil_entry_open(intents) -> float | None:
-    """Last known BIL share price seen in a BIL intent (re-park valuation)."""
-    for rec in reversed(_as_list(intents)):
-        if not isinstance(rec, dict) or rec.get("kind") != BIL_KIND:
-            continue
-        for key in ("fill_price", "ref_price", "expected_open"):
-            v = rec.get(key)
-            if v in (None, ""):
-                continue
-            try:
-                v = float(v)
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(v) and v > 0:
-                return v
-    return None
 
 
 def _positions(buy_intents, day: str) -> set[str]:
@@ -207,7 +205,8 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
 
     pct = cash_buffer_pct() if buffer_pct is None else float(buffer_pct)
     equity = max(0.0, float(sleeve_equity or 0.0))
-    cash = (float(sleeve_cash) if sleeve_cash is not None
+    from_cap = sleeve_cash is None
+    cash = (float(sleeve_cash) if not from_cap
             else max(0.0, float(buying_power or 0.0)))
     cash = max(0.0, cash)
     buffer = cash_buffer(cash, pct)
@@ -250,10 +249,12 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                 continue
         headroom = max(0.0, cash - buffer)
         needed = max(0.0, buy_total - headroom)
-        # FAIL-CLOSED 30% cap: this morning's funding sale + the open
-        # exposure must stay inside the sleeve (only relevant when we
-        # actually have to sell BIL; a covered morning never touches it).
-        if needed > 0 and sleeve_floor_breach(
+        # FAIL-CLOSED 30% cap: when sleeve cash comes from the cap (no
+        # explicit idle-cash input) an unreadable exposure must not sell.
+        # Inside sleeve-own cash the sale only frees cash already held in
+        # BIL (gap-fade exposure + BIL market value <= the cap by
+        # construction), so there is nothing to breach.
+        if needed > 0 and from_cap and sleeve_floor_breach(
                 sleeve_open_notional, equity,
                 held * (price or 0.0) if quotes_ok else 0.0):
             return {"orders": [], "buffer": buffer, "target_shares": 0,
