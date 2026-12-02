@@ -341,3 +341,31 @@ def test_negative_idle_cash_sells_bil_to_fund():
                   bil_shares_held=0, bil_price=100.0, buffer_pct=0.0)
     assert p3["orders"] == []
     assert p3["events"][0]["note"] == "no BIL held to fund the shortfall"
+
+
+# --- 7. sleeve BIL qty is min(broker BIL, sleeve ledger) -----------------
+def test_bil_qty_is_min_of_broker_and_sleeve_ledger(tmp_path, monkeypatch):
+    """The main bot can hold BIL too: a funding sale must never sell BIL the
+    sleeve does not own. Ledger 291 submitted buys, broker 500 -> 291."""
+    monkeypatch.setenv("GAPFADE_PARK_IDLE_IN_BIL", "1")
+    st = _st(tmp_path)
+    coid = bil.bil_client_order_id("buy", DAY, "park")
+    st.add_intent({"kind": "bil", "side": "buy", "symbol": "BIL",
+                   "qty": 291, "reason": "park", "client_order_id": coid,
+                   "day": DAY, "submitted": True})
+    assert bil.bil_qty(st.intents(), broker_held=500) == 291
+    assert bil.bil_qty(st.intents()) == 291          # ledger only
+    assert bil.bil_qty(st.intents(), broker_held=100) == 100   # broker bound
+    assert bil.bil_qty(st.intents(), broker_held=0) == 0
+    # no ledger evidence: a sleeve that never traded BIL owns none of it
+    assert bil.bil_qty([], broker_held=500) == 0
+    # a rejected intent never bought a share
+    st.add_intent({"kind": "bil", "side": "buy", "symbol": "BIL",
+                   "qty": 50, "reason": "park",
+                   "client_order_id": coid + "x", "day": DAY,
+                   "submitted": False})
+    assert bil.bil_qty(st.intents(), broker_held=500) == 291
+    # the REAL morning fields use the same capped holding
+    fields = runner._real_bil_fields(st, 100_000.0, bil_price=100.0,
+                                     broker_bil_held=500)
+    assert fields["bil_shares_held"] == 291

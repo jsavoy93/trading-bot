@@ -131,17 +131,14 @@ def _as_list(value) -> list:
 def bil_qty(intents, *, broker_held=None, prefix: str | None = None) -> int:
     """BIL shares the sleeve actually holds.
 
-    Broker truth wins: ``broker_held`` (e.g. from ``client.position("BIL")``)
-    is returned as-is -- only the sleeve's own ``<prefix>bil-`` orders can
-    move BIL, so the broker position IS the sleeve holding. Without a broker
-    value the ledger is used, but rejected / never-submitted records are
-    ignored (a rejected order never bought a share).
+    The sleeve's OWN holding is min(broker BIL position, sleeve ledger
+    qty): a funding sale must never sell BIL the sleeve does not own (the
+    main bot can hold BIL in the same account). Without a broker value the
+    ledger is used alone; without any ledger evidence (no submitted
+    ``<prefix>bil-`` intents) the sleeve owns nothing here, so BIL is never
+    attributed to a sleeve that never traded it. Rejected / never-submitted
+    records are ignored (a rejected order never bought a share).
     """
-    if broker_held is not None:
-        try:
-            return max(0, int(broker_held))
-        except (TypeError, ValueError):
-            return 0
     qty = 0
     for rec in _as_list(intents):
         if not isinstance(rec, dict) or rec.get("kind") != BIL_KIND:
@@ -159,7 +156,14 @@ def bil_qty(intents, *, broker_held=None, prefix: str | None = None) -> int:
             qty += n
         elif side == "sell":
             qty -= n
-    return max(0, qty)
+    qty = max(0, qty)
+    if broker_held is not None:
+        try:
+            broker = max(0, int(broker_held))
+        except (TypeError, ValueError):
+            broker = 0
+        return min(broker, qty)
+    return qty
 
 
 def _positions(buy_intents, day: str) -> set[str]:
