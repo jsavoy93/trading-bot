@@ -42,9 +42,15 @@ import json
 import math
 import os
 import tempfile
+from datetime import timezone
 from pathlib import Path
 
 from experiments.gapfade_midcap_paper import rules
+
+# GFCASH-BIL staleness: a state file older than this (calendar days,
+# America/New_York dates) is treated as ABSENT by every reader -- it
+# neutralizes the last value left behind when the flag is turned off.
+SLEEVE_STATE_MAX_AGE_DAYS = 5
 
 PARK_IDLE_ENV = "GAPFADE_PARK_IDLE_IN_BIL"
 CASH_BUFFER_PCT_ENV = "GAPFADE_BIL_CASH_BUFFER_PCT"
@@ -83,10 +89,49 @@ def sleeve_state_path(path=None, state_dir=None) -> Path:
     return Path(runner_dir or DEFAULT_STATE_DIR) / SLEEVE_STATE_FILENAME
 
 
-def write_sleeve_state(qty: int, *, path=None, state_dir=None, day=None) -> bool:
+def _now_ny(now=None):
+    return (now or rules.etc_now()).astimezone(rules.ET)
+
+
+def ny_trading_date(now=None) -> str:
+    """Trading date (``YYYY-MM-DD``) in America/New_York, for ``day``."""
+    return _now_ny(now).date().isoformat()
+
+
+def sleeve_state_is_fresh(raw, now=None) -> bool:
+    """True when a parsed state payload carries a ``day`` within the window.
+
+    Stale semantics (GFCASH-BIL, both readers): a payload with NO ``day``,
+    or whose ``day`` is a malformed date / older than
+    :data:`SLEEVE_STATE_MAX_AGE_DAYS` calendar days (America/New_York) than
+    the trading date, is ignored -- "no state file" (0 sleeve BIL). This
+    neutralizes a file written before the flag was turned off.
+    """
+    if not isinstance(raw, dict):
+        return False
+    day = raw.get("day")
+    if not isinstance(day, str) or not day.strip():
+        return False
+    try:
+        from datetime import date
+        written = date.fromisoformat(day.strip())
+    except (TypeError, ValueError):
+        return False
+    try:
+        today = _now_ny(now).date()
+    except Exception:
+        today = date.today()
+    age = (today - written).days
+    return 0 <= age <= SLEEVE_STATE_MAX_AGE_DAYS
+
+
+def write_sleeve_state(qty: int, *, path=None, state_dir=None,
+                       day=None, now=None) -> bool:
     """Persist the sleeve's BIL holding for the main bot (read-only file).
 
-    Atomic replace (tmp + os.replace); ``qty`` is clamped to >= 0. Never
+    Atomic replace (tmp + os.replace); ``qty`` is clamped to >= 0. The
+    payload ALWAYS carries ``day`` (trading date, America/New_York) and
+    ``updated_at`` (UTC ISO timestamp) so the readers can expire it. Never
     raises: a write failure only means the main bot keeps seeing the old
     (or no) value. Returns True on success.
     """
@@ -95,9 +140,13 @@ def write_sleeve_state(qty: int, *, path=None, state_dir=None, day=None) -> bool
         n = max(0, int(qty or 0))
     except (TypeError, ValueError):
         n = 0
-    payload = {"bil_symbol": BIL_SYMBOL, "bil_qty": n}
-    if day is not None:
-        payload["day"] = str(day)
+    moment = _now_ny(now)
+    payload = {
+        "bil_symbol": BIL_SYMBOL,
+        "bil_qty": n,
+        "day": str(day if day is not None else moment.date().isoformat()),
+        "updated_at": moment.astimezone(timezone.utc).isoformat(),
+    }
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(target.parent),
@@ -119,18 +168,20 @@ def write_sleeve_state(qty: int, *, path=None, state_dir=None, day=None) -> bool
         return False
 
 
-def read_sleeve_state_qty(path=None, state_dir=None) -> int:
+def read_sleeve_state_qty(path=None, state_dir=None, now=None) -> int:
     """BIL qty the sleeve recorded for the main bot (0 when unknown).
 
-    Missing / unreadable / malformed / non-BIL file => 0 (flag OFF means
-    the runner never writes it, so the main bot is identical to main).
+    Missing / unreadable / malformed / non-BIL / stale (no ``day``, or a
+    ``day`` older than :data:`SLEEVE_STATE_MAX_AGE_DAYS` calendar days)
+    file => 0 (flag OFF means the runner never writes it, so the main bot
+    is identical to main).
     """
     target = sleeve_state_path(path=path, state_dir=state_dir)
     try:
         raw = json.loads(Path(target).read_text(encoding="utf-8"))
     except Exception:
         return 0
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not sleeve_state_is_fresh(raw, now=now):
         return 0
     sym = str(raw.get("bil_symbol") or BIL_SYMBOL).upper()
     if sym != BIL_SYMBOL:
@@ -394,7 +445,12 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
     # never re-parked after exits (209 held, $9,100 idle -> target 91 <
     # held -> no order).
     # A negative idle cash means settled gap-fade exits are still OWED
-    # cash: sell BIL to fund them (same path as a funding sale).
+    # cash: sell BIL to fund them (same path as a funding sale). NOTE
+    # (GFCASH-BIL): IN PRODUCTION THIS BRANCH IS UNREACHABLE -- the runner
+    # clamps sleeve idle cash at 0 (``max(0.0, cap - exposure - held *
+    # price)`` in runner._real_bil_fields), so cash is never negative here;
+    # the sleeve simply STOPS BUYING BIL when it is over its cap. Kept for
+    # callers that pass a negative idle cash explicitly (unit tests).
     if cash < 0:
         want = int(math.ceil((buffer - cash) / price - 1e-9))
         qty = max(0, min(want, held))

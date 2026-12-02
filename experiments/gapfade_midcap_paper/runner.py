@@ -876,6 +876,12 @@ def _reconcile_bil_fills(state: StateStore, broker) -> dict:
     so tomorrow's ``bil_qty`` (and every funding sale, capped at the held
     qty) reads what the broker actually did -- a partial fill is a smaller
     holding, a cancel is no holding. BIL is never recorded as a position.
+
+    Hand-off file (flag ON only): writes the sleeve BIL qty for the main bot
+    with the trading ``day`` (America/New_York) and ``updated_at``; a flag
+    OFF pass never writes it. Readers ignore a missing/older-than-5-days
+    ``day`` (bil.sleeve_state_is_fresh), so turning the flag off lets the
+    file expire instead of shielding BIL forever.
     Idempotent: intents with a known fill are left alone, and a lookup
     failure only leaves the record for the next pass.
     """
@@ -931,7 +937,8 @@ def _reconcile_bil_fills(state: StateStore, broker) -> dict:
             from experiments.gapfade_midcap_paper import bil as bil_mod
             qty = bil_mod.bil_qty(state.intents())
             out["sleeve_state_qty"] = qty
-            out["sleeve_state_written"] = bil_mod.write_sleeve_state(qty)
+            out["sleeve_state_written"] = bil_mod.write_sleeve_state(
+                qty, day=_now().date().isoformat())
         except Exception as exc:
             print(f"after_close: sleeve BIL state write failed ({exc})",
                   file=sys.stderr)

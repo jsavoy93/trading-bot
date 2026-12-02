@@ -46,6 +46,7 @@ import logging
 import math
 import os
 import sqlite3
+from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
@@ -346,6 +347,16 @@ SLEEVE = "sleeve"              # sleeve-owned cash instrument (e.g. GFCASH-BIL B
 SLEEVE_CASH_STATE_ENV = "GAPFADE_SLEEVE_BIL_STATE"
 SLEEVE_CASH_STATE_FILENAME = "bil_sleeve_state.json"
 SLEEVE_CASH_STATE_DEFAULT_DIR = "/root/trading-data/gapfade-midcap-paper"
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+
+    _NY_TZ = _ZoneInfo("America/New_York")
+except Exception:                    # pragma: no cover - stdlib always has it
+    _NY_TZ = None
+#: GFCASH-BIL staleness: a state file whose ``day`` is missing or older
+#: than this many CALENDAR days (America/New_York dates) is ignored -- the
+#: last value left behind when the flag is turned off stops shielding BIL.
+SLEEVE_CASH_STATE_MAX_AGE_DAYS = 5
 
 
 def sleeve_cash_state_path() -> str:
@@ -358,18 +369,46 @@ def sleeve_cash_state_path() -> str:
     return os.path.join(state_dir, SLEEVE_CASH_STATE_FILENAME)
 
 
-def read_sleeve_cash_state() -> Dict[str, int]:
+def sleeve_cash_state_is_fresh(raw, now=None) -> bool:
+    """True when the payload carries a ``day`` within the staleness window.
+
+    Same rule as the runner's ``bil.sleeve_state_is_fresh`` (the file is the
+    runner's hand-off): no ``day``, a malformed ``day``, or a ``day`` older
+    than :data:`SLEEVE_CASH_STATE_MAX_AGE_DAYS` calendar days (America/New_
+    York) => stale => the file is treated as absent.
+    """
+    if not isinstance(raw, dict):
+        return False
+    day = raw.get("day")
+    if not isinstance(day, str) or not day.strip():
+        return False
+    try:
+        written = date.fromisoformat(day.strip())
+    except (TypeError, ValueError):
+        return False
+    try:
+        ref = now or datetime.now()
+        today = ref.astimezone(_NY_TZ).date()
+    except Exception:
+        today = date.today()
+    age = (today - written).days
+    return 0 <= age <= SLEEVE_CASH_STATE_MAX_AGE_DAYS
+
+
+def read_sleeve_cash_state(now=None) -> Dict[str, int]:
     """Read the sleeve cash state file -> ``{symbol: qty}`` (empty on error).
 
     Read-only, never raises. Only a JSON object with a BIL symbol and a
     positive integer qty yields anything; anything else is "no evidence".
+    A stale file (no/old ``day``) is treated as absent.
     """
     try:
         with open(sleeve_cash_state_path(), "r", encoding="utf-8") as fh:
             raw = json.load(fh)
     except Exception:
         return {}
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not sleeve_cash_state_is_fresh(
+            raw, now=now):
         return {}
     sym = str(raw.get("bil_symbol") or "BIL").upper()
     try:

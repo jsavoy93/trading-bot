@@ -5439,9 +5439,16 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         the main bot is then identical to main (BIL stays unattributed,
         untouchable and budget-counted). Attribution is further capped at
         the broker qty in :func:`classify_positions`.
+
+        Staleness (GFCASH-BIL): the file must carry a ``day`` (trading
+        date) no older than 5 calendar days; a missing or stale ``day``
+        is treated as no file (0 sleeve BIL), which neutralizes the last
+        value left behind after the flag is turned off.
         """
         try:
             raw = allocation_policy.read_sleeve_cash_state()
+            if not allocation_policy.sleeve_cash_state_is_fresh(raw):
+                raw = {}
         except Exception as e:
             logging.warning(
                 f"⚠️ Allocation: sleeve cash state unreadable ({e})")
