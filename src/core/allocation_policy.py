@@ -56,6 +56,13 @@ DEFAULT_SWING_ORDER_LABEL_PREFIXES: Tuple[str, ...] = (
     "gf_mid-",    # GAPFADE midcap paper runner (/root/strat-gapfade)
 )
 
+#: GFCASH-BIL: the GAPFADE midcap sleeve parks idle cash in BIL. Those BIL
+#: shares are the SLEEVE's cash management instrument (a T-bill ETF), not the
+#: main bot's long-term book: once filled they look like an unattributed
+#: position to the main bot. Order-label evidence that the sleeve owns BIL
+#: (its BIL MOO orders carry this prefix, e.g. gf_mid-bil-buy-...):
+SLEEVE_SAFE_SYMBOLS: Tuple[str, ...] = ("BIL",)
+
 #: Prefixes that were once shipped as the default and are now superseded by
 #: DEFAULT_SWING_ORDER_LABEL_PREFIXES. A persisted setting that exactly equals
 #: the legacy JSON list is treated as "never customized": it is widened to the
@@ -324,23 +331,60 @@ OWN = "own"                    # ledger-proven main-bot position (manageable)
 SWING = "swing"                # attributed to an external swing runner (untouchable)
 UNATTRIBUTED = "unattributed"  # not runner-labeled, not ledger-proven (untouchable,
                                # but counted toward the long-term budget)
+SLEEVE = "sleeve"              # sleeve-owned cash instrument (e.g. GFCASH-BIL BIL):
+                               # not the main bot's book, never sold by it, and NOT
+                               # counted toward the long-term budget
+
+
+def sleeve_cash_symbols(orders: Iterable[Any],
+                        prefixes: Sequence[str]) -> set:
+    """Symbols a sleeve proves it owns through its own labeled orders.
+
+    GFCASH-BIL: only :data:`SLEEVE_SAFE_SYMBOLS` can be attributed this way,
+    and only when a sleeve-labeled order (a configured swing/runner prefix,
+    e.g. ``gf_mid-bil-buy-20261104-park-291``) names that symbol. Whatever
+    this returns is evidence from RESTING or PLACED orders, never a guess:
+    an order label can only ever make the main bot MORE conservative (it
+    stops counting that position in its own book and stops trading it).
+    """
+    allowed = set(SLEEVE_SAFE_SYMBOLS)
+    found: set = set()
+    for order in orders or []:
+        try:
+            if not is_swing_labeled_order(order, prefixes):
+                continue
+            sym = str(_order_field(order, "symbol") or "").upper()
+            if sym in allowed:
+                found.add(sym)
+        except Exception as e:  # never raise into a trading loop
+            logger.debug("sleeve_cash_symbols: skipping malformed order: %s", e)
+    return found
 
 
 def classify_positions(
     positions: Iterable[Any],
     own_net: Mapping[str, float],
     swing_symbols: set,
+    sleeve_symbols: set | None = None,
 ) -> Dict[str, Any]:
     """Classify broker positions and aggregate market values.
 
+    ``sleeve_symbols`` (optional) are cash instruments a sleeve proves it
+    owns (:func:`sleeve_cash_symbols`): they are classified ``SLEEVE``, are
+    never the main bot's book, are excluded from ``long_term_book_mv`` and
+    from the unattributed bucket, and never count against the long-term
+    budget. Only symbols in :data:`SLEEVE_SAFE_SYMBOLS` are honoured, so a
+    caller cannot accidentally shield a real equity position this way.
+
     Returns {
       'by_symbol': {SYM: {'classification': ..., 'qty': float, 'market_value': float}},
-      'own_mv', 'swing_mv', 'unattributed_mv',
+      'own_mv', 'swing_mv', 'unattributed_mv', 'sleeve_mv',
       'long_term_book_mv'  # own + unattributed (budget-relevant),
     }
     """
+    sleeve_set = set(sleeve_symbols or ()) & set(SLEEVE_SAFE_SYMBOLS)
     by_symbol: Dict[str, Dict[str, Any]] = {}
-    own_mv = swing_mv = unattr_mv = 0.0
+    own_mv = swing_mv = unattr_mv = sleeve_mv = 0.0
     for position in positions or []:
         try:
             symbol = str(_order_field(position, "symbol") or "").upper()
@@ -348,7 +392,12 @@ def classify_positions(
                 continue
             qty = abs(float(_order_field(position, "qty") or 0.0))
             mv = abs(float(_order_field(position, "market_value") or 0.0))
-            if symbol in swing_symbols:
+            if symbol in sleeve_set and (symbol not in own_net
+                                         or own_net[symbol] <= 0):
+                # ledger-proven ownership always wins: if the main bot can
+                # prove it bought these shares itself, they stay OWN.
+                classification, sleeve_mv = SLEEVE, sleeve_mv + mv
+            elif symbol in swing_symbols:
                 classification, swing_mv = SWING, swing_mv + mv
             elif symbol in own_net and own_net[symbol] > 0:
                 classification, own_mv = OWN, own_mv + mv
@@ -366,6 +415,7 @@ def classify_positions(
         "own_mv": own_mv,
         "swing_mv": swing_mv,
         "unattributed_mv": unattr_mv,
+        "sleeve_mv": sleeve_mv,
         "long_term_book_mv": own_mv + unattr_mv,
     }
 

@@ -16,6 +16,12 @@ short; link files, not paragraphs.
   prefixes + runner SQLite DBs, read-only), ledger-proven ownership
   (FILLED rows only), position classification (OWN / SWING /
   UNATTRIBUTED; unattributed = untouchable but budget-counted).
+  GFCASH-BIL: a `SLEEVE` verdict for sleeve-owned cash instruments —
+  only `SLEEVE_SAFE_SYMBOLS` (BIL) qualify, proven by the sleeve's own
+  labeled orders (`sleeve_cash_symbols`, prefix e.g. `gf_mid-bil-`); a
+  sleeve symbol the main bot's ledger also proves is OWN instead, sleeve
+  market value is reported as `sleeve_mv` and is never part of
+  `long_term_book_mv`.
   `DEFAULT_SWING_ORDER_LABEL_PREFIXES` = `sl_short-` (C4), `rsi2-`
   (RSI(2)), `gf_mid-` (GAPFADE midcap). `normalize_swing_order_label_prefixes`
   widens a persisted value that exactly equals a superseded shipped default
