@@ -3,6 +3,7 @@ Enhanced trading bot with simple REST API database integration.
 Works around package conflicts by using direct HTTP requests.
 """
 import os
+import json
 import shutil
 import importlib
 import time
@@ -5446,15 +5447,18 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         value left behind after the flag is turned off.
         """
         try:
-            raw = allocation_policy.read_sleeve_cash_state()
-            if not allocation_policy.sleeve_cash_state_is_fresh(raw):
-                raw = {}
+            with open(allocation_policy.sleeve_cash_state_path(),
+                      "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
         except Exception as e:
             logging.warning(
                 f"⚠️ Allocation: sleeve cash state unreadable ({e})")
             return {}
         try:
-            return allocation_policy.sleeve_cash_qty(raw)
+            if not allocation_policy.sleeve_cash_state_is_fresh(payload):
+                return {}   # stale / no day => same as no file
+            return allocation_policy.sleeve_cash_qty(
+                allocation_policy.bil_qty_from_payload(payload))
         except Exception as e:
             logging.warning(
                 f"⚠️ Allocation: sleeve attribution skipped ({e})")

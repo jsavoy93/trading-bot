@@ -376,14 +376,15 @@ def test_sleeve_state_roundtrip_and_zero_on_missing(tmp_path):
     """The main bot reads a fixed-path JSON; missing/garbage => 0."""
     p = tmp_path / "bil_sleeve_state.json"
     assert bil.read_sleeve_state_qty(path=p) == 0        # missing
-    assert bil.write_sleeve_state(291, path=p, day=DAY) is True
-    assert bil.read_sleeve_state_qty(path=p) == 291
+    now = datetime.fromisoformat(DAY + "T15:00:00+00:00")
+    assert bil.write_sleeve_state(291, path=p, day=DAY, now=now) is True
+    assert bil.read_sleeve_state_qty(path=p, now=now) == 291
     p.write_text("not json", encoding="utf-8")           # unreadable
     assert bil.read_sleeve_state_qty(path=p) == 0
     p.write_text('{"bil_symbol": "SPY", "bil_qty": 9}', encoding="utf-8")
     assert bil.read_sleeve_state_qty(path=p) == 0        # wrong symbol
-    assert bil.write_sleeve_state(-5, path=p, day=DAY) is True  # clamp
-    assert bil.read_sleeve_state_qty(path=p) == 0
+    assert bil.write_sleeve_state(-5, path=p, day=DAY, now=now) is True
+    assert bil.read_sleeve_state_qty(path=p, now=now) == 0  # clamped
 
 
 def test_sleeve_state_fixed_path_convention(monkeypatch, tmp_path):

@@ -395,6 +395,25 @@ def sleeve_cash_state_is_fresh(raw, now=None) -> bool:
     return 0 <= age <= SLEEVE_CASH_STATE_MAX_AGE_DAYS
 
 
+def bil_qty_from_payload(raw) -> Dict[str, int]:
+    """Sanitized ``{symbol: qty}`` from an already-read state payload.
+
+    Freshness is NOT re-checked here (the caller has done it against the
+    raw dict, which carries ``day``); only symbol/qty are validated, with
+    the exact rules of :func:`read_sleeve_cash_state`.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    sym = str(raw.get("bil_symbol") or "BIL").upper()
+    try:
+        n = int(float(raw.get("bil_qty") or 0))
+    except (TypeError, ValueError):
+        return {}
+    if n <= 0:
+        return {}
+    return sleeve_cash_qty({sym: n})
+
+
 def read_sleeve_cash_state(now=None) -> Dict[str, int]:
     """Read the sleeve cash state file -> ``{symbol: qty}`` (empty on error).
 
