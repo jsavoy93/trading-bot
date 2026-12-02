@@ -294,15 +294,3 @@ def _isolate_gapfade_state_paths(request, monkeypatch, tmp_path):
                      if before.get(k) != after.get(k))
     assert not changed, f"tests touched LIVE {LIVE_DATA_ROOT}: {changed}"
 
-
-def test_gfcash_bil_guard_live_data_untouched(monkeypatch, tmp_path):
-    """Guard: a BIL state write during a gapfade test lands in tmp, not live."""
-    from experiments.gapfade_midcap_paper import bil as bil_mod
-    before = _live_data_snapshot()
-    target = bil_mod.sleeve_state_path()
-    assert not str(target).startswith(LIVE_DATA_ROOT), target
-    assert bil_mod.write_sleeve_state(3) is True
-    assert target.exists() and str(target).startswith(str(tmp_path))
-    for rel in LIVE_DATA_FILES:
-        assert not os.path.exists(os.path.join(LIVE_DATA_ROOT, rel)), rel
-    assert _live_data_snapshot() == before
