@@ -5428,30 +5428,30 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             )
         return 0.0
 
-    def get_sleeve_cash_symbols(self) -> set:
-        """Symbols a swing sleeve proves it owns as CASH (GFCASH-BIL BIL).
+    def get_sleeve_cash_qty(self) -> dict:
+        """Quantities a swing sleeve proves it holds as CASH (GFCASH-BIL).
 
-        Evidence is the sleeve's OWN order labels (``gf_mid-bil-...``): the
-        GAPFADE midcap sleeve parks idle cash in BIL, so a filled BIL
-        position that the main bot's ledger cannot claim belongs to that
-        sleeve, not to the main bot's long-term book. Any read failure
-        returns an empty set (fail-closed: the position then stays
-        unattributed, untouchable and budget-counted, exactly as today).
+        Evidence is the sleeve runner's own read-only state file (written
+        after each fill reconcile), NOT open orders: a filled BIL MOO has
+        no resting order left, so order labels go silent exactly when the
+        position exists. A missing/unreadable file, or a symbol outside
+        :data:`allocation_policy.SLEEVE_SAFE_SYMBOLS`, yields nothing --
+        the main bot is then identical to main (BIL stays unattributed,
+        untouchable and budget-counted). Attribution is further capped at
+        the broker qty in :func:`classify_positions`.
         """
         try:
-            orders = list(self.trading_client.get_orders())
+            raw = allocation_policy.read_sleeve_cash_state()
         except Exception as e:
             logging.warning(
-                f"⚠️ Allocation: could not read orders for sleeve attribution: {e}"
-            )
-            return set()
+                f"⚠️ Allocation: sleeve cash state unreadable ({e})")
+            return {}
         try:
-            return allocation_policy.sleeve_cash_symbols(
-                orders, self._swing_order_prefixes())
+            return allocation_policy.sleeve_cash_qty(raw)
         except Exception as e:
             logging.warning(
                 f"⚠️ Allocation: sleeve attribution skipped ({e})")
-            return set()
+            return {}
 
     def get_position_ownership(self, force_refresh: bool = False) -> Dict[str, Any]:
         """Classify every broker position: own / swing / unattributed / sleeve."""
@@ -5464,9 +5464,9 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             return {"by_symbol": {}, "own_mv": 0.0, "swing_mv": 0.0,
                     "unattributed_mv": 0.0, "sleeve_mv": 0.0,
                     "long_term_book_mv": 0.0}
-        sleeve_symbols = self.get_sleeve_cash_symbols()
+        sleeve_qty = self.get_sleeve_cash_qty()
         return allocation_policy.classify_positions(
-            positions, own_net, swing_symbols, sleeve_symbols=sleeve_symbols)
+            positions, own_net, swing_symbols, sleeve_qty=sleeve_qty)
 
     def get_allocation_budget_view(self) -> Optional[Dict[str, Any]]:
         """Snapshot of the REBAL-40-50-10 budget math (read-only).

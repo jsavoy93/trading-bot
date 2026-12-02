@@ -921,7 +921,29 @@ def _reconcile_bil_fills(state: StateStore, broker) -> dict:
             out["bil_held"] = bil_mod.bil_qty(state.intents())
         except Exception:
             pass
+    if _bil_parking_enabled_for_state():
+        # read-only hand-off for the main bot: what the sleeve holds now
+        # (sleeve-ledger evidence; the main bot additionally caps it at the
+        # broker BIL qty). Missing file => the main bot treats it as 0.
+        # Fixed path (state.py's resolve_state_dir convention) so the main
+        # bot can find it without knowing our --state-dir override.
+        try:
+            from experiments.gapfade_midcap_paper import bil as bil_mod
+            qty = bil_mod.bil_qty(state.intents())
+            out["sleeve_state_qty"] = qty
+            out["sleeve_state_written"] = bil_mod.write_sleeve_state(qty)
+        except Exception as exc:
+            print(f"after_close: sleeve BIL state write failed ({exc})",
+                  file=sys.stderr)
     return out
+
+
+def _bil_parking_enabled_for_state() -> bool:
+    try:
+        from experiments.gapfade_midcap_paper import bil as bil_mod
+        return bool(bil_mod.park_idle_enabled())
+    except Exception:
+        return False
 
 
 def execute_after_close(state: StateStore, plan: dict, broker, data,

@@ -369,3 +369,54 @@ def test_bil_qty_is_min_of_broker_and_sleeve_ledger(tmp_path, monkeypatch):
     fields = runner._real_bil_fields(st, 100_000.0, bil_price=100.0,
                                      broker_bil_held=500)
     assert fields["bil_shares_held"] == 291
+
+
+# --- 8. read-only sleeve state file (main-bot attribution) ----------------
+def test_sleeve_state_roundtrip_and_zero_on_missing(tmp_path):
+    """The main bot reads a fixed-path JSON; missing/garbage => 0."""
+    p = tmp_path / "bil_sleeve_state.json"
+    assert bil.read_sleeve_state_qty(path=p) == 0        # missing
+    assert bil.write_sleeve_state(291, path=p, day=DAY) is True
+    assert bil.read_sleeve_state_qty(path=p) == 291
+    p.write_text("not json", encoding="utf-8")           # unreadable
+    assert bil.read_sleeve_state_qty(path=p) == 0
+    p.write_text('{"bil_symbol": "SPY", "bil_qty": 9}', encoding="utf-8")
+    assert bil.read_sleeve_state_qty(path=p) == 0        # wrong symbol
+    assert bil.write_sleeve_state(-5, path=p) is True     # clamped
+    assert bil.read_sleeve_state_qty(path=p) == 0
+
+
+def test_sleeve_state_fixed_path_convention(monkeypatch, tmp_path):
+    monkeypatch.setenv("GAPFADE_MIDCAP_STATE_DIR", str(tmp_path))
+    assert bil.sleeve_state_path() == tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(tmp_path / "x.json"))
+    assert bil.sleeve_state_path() == tmp_path / "x.json"
+
+
+def test_reconcile_writes_sleeve_state_after_fill(tmp_path, monkeypatch):
+    """A filled park order leaves a state file the main bot can read."""
+    monkeypatch.setenv("GAPFADE_PARK_IDLE_IN_BIL", "1")
+    state_p = tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(state_p))
+    st = _st(tmp_path)
+    coid = bil.bil_client_order_id("buy", DAY, "park")
+    st.add_intent({"kind": "bil", "side": "buy", "symbol": "BIL",
+                   "qty": 291, "reason": "park", "client_order_id": coid,
+                   "day": DAY, "submitted": True})
+
+    class _B:
+        def order_by_client_id(self, c):
+            assert c == coid
+            return {"status": "filled", "filled_qty": 291,
+                    "filled_avg_price": 91.5, "id": "o1"}
+    out = runner._reconcile_bil_fills(st, _B())
+    assert out["sleeve_state_written"] is True
+    assert bil.read_sleeve_state_qty(path=state_p) == 291
+
+
+def test_reconcile_writes_nothing_when_flag_off(tmp_path, monkeypatch):
+    state_p = tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(state_p))
+    st = _st(tmp_path)
+    runner._reconcile_bil_fills(st, object())
+    assert not state_p.exists()                 # no intent, no write

@@ -3,11 +3,14 @@
 Once a BIL parking order fills, the broker shows BIL as a position with no
 main-bot ledger row: without attribution it lands in the main bot's
 long_term_book_mv (allocated budget, untouchable). Evidence that the
-GAPFADE sleeve owns it is ITS OWN order labels (``gf_mid-bil-...``), the
-same label-prefix mechanism swing attribution already uses. Such a
-position is classified SLEEVE: never the main bot's book, never sold by it,
-never counted against the long-term budget.
+GAPFADE sleeve owns it is the runner's read-only state file written after
+each fill reconcile (``bil_sleeve_state.json``, ``{"bil_qty": N}``) -- open
+order labels are NOT evidence, because a filled MOO leaves no order behind.
+Attribution is capped at min(file qty, broker qty); ledger-proven BIL stays
+OWN; a missing/unreadable file leaves the main bot identical to main.
 """
+
+import json
 
 import pytest
 
@@ -15,24 +18,18 @@ from src.core import allocation_policy as ap
 from types import SimpleNamespace
 
 
-def _order(client_order_id, symbol):
-    return SimpleNamespace(client_order_id=client_order_id, symbol=symbol)
-
-
 def _position(symbol, qty, market_value):
     return SimpleNamespace(symbol=symbol, qty=qty, market_value=market_value)
 
 
-def test_sleeve_bil_order_labels_name_only_bil():
-    orders = [
-        _order("gf_mid-bil-buy-20261104-park-291", "BIL"),
-        _order("gf_mid-bil-sell-20261105-funding-3", "BIL"),
-        _order("gf_mid-AAA-20261104-1", "AAA"),
-        _order("rsi2-BIL-20261104-1", "BIL"),          # not a BIL-owned path
-        _order("gf_mid-bil-buy-20261104-park-1", "SPY"),  # equity: rejected
-    ]
-    assert ap.sleeve_cash_symbols(
-        orders, ap.DEFAULT_SWING_ORDER_LABEL_PREFIXES) == {"BIL"}
+# --- pure policy ----------------------------------------------------------
+
+def test_sleeve_cash_qty_sanitizes():
+    assert ap.sleeve_cash_qty({"BIL": 291}) == {"BIL": 291}
+    assert ap.sleeve_cash_qty({"BIL": "12"}) == {"BIL": 12}
+    assert ap.sleeve_cash_qty({"BIL": 0, "SPY": 10}) == {}
+    assert ap.sleeve_cash_qty({"BIL": "x"}) == {}
+    assert ap.sleeve_cash_qty(None) == {}
 
 
 def test_sleeve_bil_position_not_in_long_term_book():
@@ -43,35 +40,49 @@ def test_sleeve_bil_position_not_in_long_term_book():
     ]
     out = ap.classify_positions(
         positions, own_net={"CMA": 17.0}, swing_symbols=set(),
-        sleeve_symbols={"BIL"})
+        sleeve_qty={"BIL": 291})
     assert out["by_symbol"]["BIL"]["classification"] == ap.SLEEVE
     assert out["sleeve_mv"] == pytest.approx(29_100.0)
     assert out["unattributed_mv"] == pytest.approx(10_711.23)
-    # the park cash never eats the main bot's 40% budget
     assert out["long_term_book_mv"] == pytest.approx(1_507.39 + 10_711.23)
 
 
 def test_only_sleeve_safe_symbols_are_shielded():
-    # a caller passing an equity symbol cannot leak it out of the budget
     out = ap.classify_positions(
         [_position("AAPL", 10, 2_000.0)], own_net={}, swing_symbols=set(),
-        sleeve_symbols={"AAPL", "BIL"})
+        sleeve_qty={"AAPL": 10, "BIL": 3})
     assert out["by_symbol"]["AAPL"]["classification"] == ap.UNATTRIBUTED
     assert out["long_term_book_mv"] == pytest.approx(2_000.0)
 
 
 def test_ledger_proven_own_bil_stays_own():
-    # the main bot itself bought BIL once (own trades row FILLED): ownership
-    # is proven, so it is not hidden by label evidence
     out = ap.classify_positions(
         [_position("BIL", 5, 500.0)], own_net={"BIL": 5.0},
-        swing_symbols=set(), sleeve_symbols={"BIL"})
+        swing_symbols=set(), sleeve_qty={"BIL": 5})
     assert out["by_symbol"]["BIL"]["classification"] == ap.OWN
     assert out["long_term_book_mv"] == pytest.approx(500.0)
 
 
-def test_classification_without_sleeve_symbols_is_unchanged():
-    # default-off behaviour: no sleeve_symbols => BIL behaves as before
+def test_attribution_capped_at_min_file_and_broker():
+    # file says 291, broker shows 500: 209 shares the sleeve does not own
+    # stay unattributed (budget-counted, never sold) -- exactly as today.
+    out = ap.classify_positions(
+        [_position("BIL", 500, 50_000.0)], own_net={}, swing_symbols=set(),
+        sleeve_qty={"BIL": 291})
+    assert out["by_symbol"]["BIL"]["classification"] == ap.SLEEVE
+    assert out["by_symbol"]["BIL"]["sleeve_qty"] == pytest.approx(291)
+    assert out["sleeve_mv"] == pytest.approx(291 * 100.0)
+    assert out["unattributed_mv"] == pytest.approx(209 * 100.0)
+    assert out["long_term_book_mv"] == pytest.approx(20_900.0)
+    # broker shows fewer than the file: broker wins
+    out2 = ap.classify_positions(
+        [_position("BIL", 100, 10_000.0)], own_net={}, swing_symbols=set(),
+        sleeve_qty={"BIL": 291})
+    assert out2["sleeve_mv"] == pytest.approx(10_000.0)
+    assert out2["unattributed_mv"] == 0.0
+
+
+def test_classification_without_sleeve_qty_is_unchanged():
     out = ap.classify_positions(
         [_position("BIL", 5, 500.0)], own_net={}, swing_symbols=set())
     assert out["by_symbol"]["BIL"]["classification"] == ap.UNATTRIBUTED
@@ -79,7 +90,22 @@ def test_classification_without_sleeve_symbols_is_unchanged():
     assert out["long_term_book_mv"] == pytest.approx(500.0)
 
 
-def _bot_with(orders):
+def test_read_sleeve_cash_state(tmp_path, monkeypatch):
+    p = tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    assert ap.read_sleeve_cash_state() == {}            # missing file
+    p.write_text('{"bil_symbol": "BIL", "bil_qty": 291}', encoding="utf-8")
+    assert ap.read_sleeve_cash_state() == {"BIL": 291}
+    p.write_text("{broken", encoding="utf-8")
+    assert ap.read_sleeve_cash_state() == {}            # unreadable
+    p.write_text(json.dumps({"bil_symbol": "BIL", "bil_qty": 0}),
+                 encoding="utf-8")
+    assert ap.read_sleeve_cash_state() == {}
+
+
+# --- bot wiring -----------------------------------------------------------
+
+def _bot_with(state_path=None):
     from src.core.smart_bot import SmartTradingBot
     bot = SmartTradingBot.__new__(SmartTradingBot)
     bot.swing_order_label_prefixes = '["sl_short-", "rsi2-", "gf_mid-"]'
@@ -90,31 +116,63 @@ def _bot_with(orders):
             _position("BIL", 291, 29_100.0),
             _position("AVTR", 679, 10_711.23),
         ],
-        get_orders=lambda: [
-            _order("gf_mid-bil-buy-20261104-park-291", "BIL")],
+        # a filled steady state: nothing open, and the bot must not read
+        # orders at all for sleeve attribution
+        get_orders=_boom,
     )
     return bot
 
 
-def test_bot_ownership_excludes_bil_from_long_term_book():
-    out = _bot_with([]).get_position_ownership(force_refresh=True)
+def _boom(*a, **k):
+    raise AssertionError("get_orders must not be called for sleeve attribution")
+
+
+def _write(path, qty):
+    path.write_text(json.dumps({"bil_symbol": "BIL", "bil_qty": qty}),
+                    encoding="utf-8")
+
+
+def test_bot_filled_steady_state_attributes_bil(tmp_path, monkeypatch):
+    p = tmp_path / "bil_sleeve_state.json"
+    _write(p, 291)
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    out = _bot_with().get_position_ownership(force_refresh=True)
     assert out["by_symbol"]["BIL"]["classification"] == ap.SLEEVE
+    assert out["sleeve_mv"] == pytest.approx(29_100.0)
     assert out["long_term_book_mv"] == pytest.approx(10_711.23)
 
 
-def test_bot_ownership_without_bil_labels_is_unchanged():
-    bot = _bot_with([])
-    bot.trading_client.get_orders = lambda: []
-    out = bot.get_position_ownership(force_refresh=True)
+def test_bot_without_state_file_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE",
+                       str(tmp_path / "absent.json"))
+    out = _bot_with().get_position_ownership(force_refresh=True)
     assert out["by_symbol"]["BIL"]["classification"] == ap.UNATTRIBUTED
     assert out["long_term_book_mv"] == pytest.approx(29_100.0 + 10_711.23)
 
 
-def test_bot_ownership_order_read_failure_fails_closed():
-    bot = _bot_with([])
-
-    def _boom():
-        raise RuntimeError("orders unavailable")
-    bot.trading_client.get_orders = _boom
-    out = bot.get_position_ownership(force_refresh=True)
+def test_bot_unreadable_state_file_fails_closed(tmp_path, monkeypatch):
+    p = tmp_path / "bil_sleeve_state.json"
+    p.write_text("garbage", encoding="utf-8")
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    out = _bot_with().get_position_ownership(force_refresh=True)
     assert out["by_symbol"]["BIL"]["classification"] == ap.UNATTRIBUTED
+    assert out["long_term_book_mv"] == pytest.approx(29_100.0 + 10_711.23)
+
+
+def test_bot_other_holdings_unaffected(tmp_path, monkeypatch):
+    p = tmp_path / "bil_sleeve_state.json"
+    _write(p, 291)
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    bot = _bot_with()
+    bot.trading_client.get_all_positions = lambda: [
+        _position("BIL", 291, 29_100.0),
+        _position("AVTR", 679, 10_711.23),
+        _position("CMA", 17, 1_507.39),
+    ]
+    bot._own_net_cache = ({"CMA": 17.0}, 1e18)
+    bot._ledger_own_net_qty = lambda force_refresh=False: {"CMA": 17.0}
+    bot.trading_client.get_orders = lambda: []   # swing attribution only
+    out = bot.get_position_ownership(force_refresh=True)
+    assert out["by_symbol"]["AVTR"]["classification"] == ap.UNATTRIBUTED
+    assert out["by_symbol"]["CMA"]["classification"] == ap.OWN
+    assert out["long_term_book_mv"] == pytest.approx(10_711.23 + 1_507.39)

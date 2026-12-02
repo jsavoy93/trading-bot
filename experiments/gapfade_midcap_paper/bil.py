@@ -38,8 +38,11 @@ skipped with a warning (gap-fade trading is never blocked).
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import tempfile
+from pathlib import Path
 
 from experiments.gapfade_midcap_paper import rules
 
@@ -49,10 +52,94 @@ DEFAULT_CASH_BUFFER_PCT = 3.0
 BIL_SYMBOL = "BIL"
 BIL_EVENT = "BIL_ORDER"
 BIL_KIND = "bil"
+# Read-only hand-off file for the MAIN bot (see write_sleeve_state): the
+# sleeve's BIL holding after reconcile, at a fixed path inside the state
+# dir. BIL-safety is enforced in read_sleeve_state_qty.
+SLEEVE_STATE_FILENAME = "bil_sleeve_state.json"
+SLEEVE_STATE_PATH_ENV = "GAPFADE_SLEEVE_BIL_STATE"
+DEFAULT_STATE_DIR = "/root/trading-data/gapfade-midcap-paper"
 
 # one frozen cash buffer for the whole run so plan() (target math, used for
 # sizing and the plan) and the executor (stale-quote re-check) agree.
 _buffer_pct_cache: float | None = None
+
+
+def sleeve_state_path(path=None, state_dir=None) -> Path:
+    """Fixed path of the read-only sleeve BIL state file (main-bot input).
+
+    Explicit ``path`` wins, then ``GAPFADE_SLEEVE_BIL_STATE``, then
+    ``state_dir`` -- defaulting to the same directory the runner's
+    StateStore uses (``GAPFADE_MIDCAP_STATE_DIR`` env or
+    ``/root/trading-data/gapfade-midcap-paper``).
+    """
+    if path:
+        return Path(path)
+    env = os.environ.get(SLEEVE_STATE_PATH_ENV)
+    if env:
+        return Path(env)
+    if state_dir:
+        return Path(state_dir) / SLEEVE_STATE_FILENAME
+    runner_dir = os.environ.get("GAPFADE_MIDCAP_STATE_DIR")
+    return Path(runner_dir or DEFAULT_STATE_DIR) / SLEEVE_STATE_FILENAME
+
+
+def write_sleeve_state(qty: int, *, path=None, state_dir=None, day=None) -> bool:
+    """Persist the sleeve's BIL holding for the main bot (read-only file).
+
+    Atomic replace (tmp + os.replace); ``qty`` is clamped to >= 0. Never
+    raises: a write failure only means the main bot keeps seeing the old
+    (or no) value. Returns True on success.
+    """
+    target = sleeve_state_path(path=path, state_dir=state_dir)
+    try:
+        n = max(0, int(qty or 0))
+    except (TypeError, ValueError):
+        n = 0
+    payload = {"bil_symbol": BIL_SYMBOL, "bil_qty": n}
+    if day is not None:
+        payload["day"] = str(day)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(target.parent),
+                                   prefix=target.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
+def read_sleeve_state_qty(path=None, state_dir=None) -> int:
+    """BIL qty the sleeve recorded for the main bot (0 when unknown).
+
+    Missing / unreadable / malformed / non-BIL file => 0 (flag OFF means
+    the runner never writes it, so the main bot is identical to main).
+    """
+    target = sleeve_state_path(path=path, state_dir=state_dir)
+    try:
+        raw = json.loads(Path(target).read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    sym = str(raw.get("bil_symbol") or BIL_SYMBOL).upper()
+    if sym != BIL_SYMBOL:
+        return 0
+    try:
+        n = int(float(raw.get("bil_qty") or 0))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, n)
 
 
 def reset_buffer_pct_cache() -> None:

@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import sqlite3
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -336,45 +337,98 @@ SLEEVE = "sleeve"              # sleeve-owned cash instrument (e.g. GFCASH-BIL B
                                # counted toward the long-term budget
 
 
-def sleeve_cash_symbols(orders: Iterable[Any],
-                        prefixes: Sequence[str]) -> set:
-    """Symbols a sleeve proves it owns through its own labeled orders.
+#: GFCASH-BIL: fixed read-only state file the GAPFADE midcap runner writes
+#: (``experiments/gapfade_midcap_paper/bil.py``, ``write_sleeve_state``) in
+#: the same dir as its StateStore: ``GAPFADE_MIDCAP_STATE_DIR`` env or
+#: ``/root/trading-data/gapfade-midcap-paper``. Payload: ``{"bil_symbol":
+#: "BIL", "bil_qty": <int>, "day": "YYYY-MM-DD"}``. Missing/unreadable =>
+#: no sleeve attribution (main bot identical to main).
+SLEEVE_CASH_STATE_ENV = "GAPFADE_SLEEVE_BIL_STATE"
+SLEEVE_CASH_STATE_FILENAME = "bil_sleeve_state.json"
+SLEEVE_CASH_STATE_DEFAULT_DIR = "/root/trading-data/gapfade-midcap-paper"
 
-    GFCASH-BIL: only :data:`SLEEVE_SAFE_SYMBOLS` can be attributed this way,
-    and only when a sleeve-labeled order (a configured swing/runner prefix,
-    e.g. ``gf_mid-bil-buy-20261104-park-291``) names that symbol. Whatever
-    this returns is evidence from RESTING or PLACED orders, never a guess:
-    an order label can only ever make the main bot MORE conservative (it
-    stops counting that position in its own book and stops trading it).
+
+def sleeve_cash_state_path() -> str:
+    """Fixed path of the runner's read-only sleeve cash state file."""
+    explicit = os.environ.get(SLEEVE_CASH_STATE_ENV)
+    if explicit:
+        return explicit
+    state_dir = (os.environ.get("GAPFADE_MIDCAP_STATE_DIR")
+                 or SLEEVE_CASH_STATE_DEFAULT_DIR)
+    return os.path.join(state_dir, SLEEVE_CASH_STATE_FILENAME)
+
+
+def read_sleeve_cash_state() -> Dict[str, int]:
+    """Read the sleeve cash state file -> ``{symbol: qty}`` (empty on error).
+
+    Read-only, never raises. Only a JSON object with a BIL symbol and a
+    positive integer qty yields anything; anything else is "no evidence".
+    """
+    try:
+        with open(sleeve_cash_state_path(), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    sym = str(raw.get("bil_symbol") or "BIL").upper()
+    try:
+        n = int(float(raw.get("bil_qty") or 0))
+    except (TypeError, ValueError):
+        return {}
+    if n <= 0:
+        return {}
+    return {sym: n}
+
+
+def sleeve_cash_qty(sleeve_qty: Mapping[str, Any] | None) -> Dict[str, int]:
+    """Sanitized sleeve-owned cash quantities from the runner's state file.
+
+    GFCASH-BIL: the GAPFADE midcap runner writes the BIL shares its sleeve
+    owns to a small read-only JSON file after reconcile (see bil.py). Open
+    orders are NOT evidence -- once the BIL MOO fills the order is closed,
+    so a filled steady state would look like an unattributed main-bot
+    position. Values are only honoured for :data:`SLEEVE_SAFE_SYMBOLS`,
+    are floored to int and clamped to >= 0. A missing/empty map (flag OFF,
+    no file, unreadable file) returns ``{}`` => the main bot is identical
+    to main.
     """
     allowed = set(SLEEVE_SAFE_SYMBOLS)
-    found: set = set()
-    for order in orders or []:
+    out: Dict[str, int] = {}
+    try:
+        items = list((sleeve_qty or {}).items())
+    except Exception:
+        return out
+    for sym, qty in items:
         try:
-            if not is_swing_labeled_order(order, prefixes):
+            key = str(sym or "").upper()
+            if key not in allowed:
                 continue
-            sym = str(_order_field(order, "symbol") or "").upper()
-            if sym in allowed:
-                found.add(sym)
-        except Exception as e:  # never raise into a trading loop
-            logger.debug("sleeve_cash_symbols: skipping malformed order: %s", e)
-    return found
+            n = int(float(qty or 0))
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            out[key] = n
+    return out
 
 
 def classify_positions(
     positions: Iterable[Any],
     own_net: Mapping[str, float],
     swing_symbols: set,
-    sleeve_symbols: set | None = None,
+    sleeve_qty: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Classify broker positions and aggregate market values.
 
-    ``sleeve_symbols`` (optional) are cash instruments a sleeve proves it
-    owns (:func:`sleeve_cash_symbols`): they are classified ``SLEEVE``, are
-    never the main bot's book, are excluded from ``long_term_book_mv`` and
-    from the unattributed bucket, and never count against the long-term
-    budget. Only symbols in :data:`SLEEVE_SAFE_SYMBOLS` are honoured, so a
-    caller cannot accidentally shield a real equity position this way.
+    ``sleeve_qty`` (optional) maps a cash symbol to the quantity a sleeve
+    proves it owns (:func:`sleeve_cash_qty`, from the runner's state
+    file). Up to ``min(sleeve_qty, broker qty)`` shares are classified
+    ``SLEEVE``: never the main bot's book, excluded from
+    ``long_term_book_mv`` and the unattributed bucket, never counted
+    against the long-term budget. Any excess the sleeve does not own stays
+    unattributed (fail-closed), and a ledger-proven share stays OWN. Only
+    :data:`SLEEVE_SAFE_SYMBOLS` are honoured so a caller cannot shield a
+    real equity position this way.
 
     Returns {
       'by_symbol': {SYM: {'classification': ..., 'qty': float, 'market_value': float}},
@@ -382,7 +436,7 @@ def classify_positions(
       'long_term_book_mv'  # own + unattributed (budget-relevant),
     }
     """
-    sleeve_set = set(sleeve_symbols or ()) & set(SLEEVE_SAFE_SYMBOLS)
+    sleeve_owned = sleeve_cash_qty(sleeve_qty)
     by_symbol: Dict[str, Dict[str, Any]] = {}
     own_mv = swing_mv = unattr_mv = sleeve_mv = 0.0
     for position in positions or []:
@@ -392,12 +446,28 @@ def classify_positions(
                 continue
             qty = abs(float(_order_field(position, "qty") or 0.0))
             mv = abs(float(_order_field(position, "market_value") or 0.0))
-            if symbol in sleeve_set and (symbol not in own_net
-                                         or own_net[symbol] <= 0):
+            if (symbol in sleeve_owned and (symbol not in own_net
+                                            or own_net[symbol] <= 0)):
                 # ledger-proven ownership always wins: if the main bot can
                 # prove it bought these shares itself, they stay OWN.
-                classification, sleeve_mv = SLEEVE, sleeve_mv + mv
-            elif symbol in swing_symbols:
+                # Attribution is capped at min(file qty, broker qty); any
+                # excess the sleeve does not own fails closed (unattributed,
+                # budget-counted) but is never sold by the main bot.
+                owned = min(float(sleeve_owned[symbol]), qty)
+                unit = (mv / qty) if qty > 0 else 0.0
+                sleeve_part = owned * unit
+                sleeve_mv += sleeve_part
+                by_symbol[symbol] = {
+                    "classification": SLEEVE,
+                    "qty": qty,
+                    "market_value": mv,
+                    "sleeve_qty": owned,
+                    "sleeve_mv": sleeve_part,
+                }
+                if qty > owned + 1e-9:
+                    unattr_mv += mv - sleeve_part
+                continue
+            if symbol in swing_symbols:
                 classification, swing_mv = SWING, swing_mv + mv
             elif symbol in own_net and own_net[symbol] > 0:
                 classification, own_mv = OWN, own_mv + mv
