@@ -382,11 +382,14 @@ def test_sleeve_state_roundtrip_and_zero_on_missing(tmp_path):
     assert bil.read_sleeve_state_qty(path=p) == 0
     p.write_text('{"bil_symbol": "SPY", "bil_qty": 9}', encoding="utf-8")
     assert bil.read_sleeve_state_qty(path=p) == 0        # wrong symbol
-    assert bil.write_sleeve_state(-5, path=p) is True     # clamped
+    assert bil.write_sleeve_state(-5, path=p, day=DAY) is True  # clamp
     assert bil.read_sleeve_state_qty(path=p) == 0
 
 
 def test_sleeve_state_fixed_path_convention(monkeypatch, tmp_path):
+    # the suite fixture pre-sets GAPFADE_SLEEVE_BIL_STATE; drop it so the
+    # derived default path under GAPFADE_MIDCAP_STATE_DIR is exercised.
+    monkeypatch.delenv("GAPFADE_SLEEVE_BIL_STATE", raising=False)
     monkeypatch.setenv("GAPFADE_MIDCAP_STATE_DIR", str(tmp_path))
     assert bil.sleeve_state_path() == tmp_path / "bil_sleeve_state.json"
     monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(tmp_path / "x.json"))
@@ -412,6 +415,15 @@ def test_reconcile_writes_sleeve_state_after_fill(tmp_path, monkeypatch):
     out = runner._reconcile_bil_fills(st, _B())
     assert out["sleeve_state_written"] is True
     assert bil.read_sleeve_state_qty(path=state_p) == 291
+
+
+def test_write_path_never_live_without_env(monkeypatch, tmp_path):
+    """Belt and braces: with the isolation env in place (as the fixture
+    sets it) the resolved path is under tmp, never /root/trading-data."""
+    monkeypatch.setenv("GAPFADE_MIDCAP_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE",
+                       str(tmp_path / "bil_sleeve_state.json"))
+    assert str(bil.sleeve_state_path()).startswith(str(tmp_path))
 
 
 def test_reconcile_writes_nothing_when_flag_off(tmp_path, monkeypatch):

@@ -9,7 +9,7 @@ never in the 3-name cap / exits / stops / P&L, always inside sleeve cash.
 import json
 import random
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -328,3 +328,92 @@ def test_print_plan_shows_bil(tmp_path, monkeypatch, capsys):
     runner._print_plan(plan)
     out = capsys.readouterr().out
     assert "BIL(OPG)  buy BIL qty=291" in out
+
+
+# --- GFCASH-BIL staleness: the hand-off file expires ----------------------
+# A stale file is what the flag being turned OFF leaves behind. Every
+# reader must treat a missing/malformed/old ``day`` as "no file".
+
+def _frozen(at="2026-11-10T15:00:00+00:00"):
+    """A fixed instant (10:00 New York) so 'days old' is deterministic."""
+    return datetime.fromisoformat(at)
+
+
+def _day_minus(at, days):
+    return (at.date() - timedelta(days=days)).isoformat()
+
+
+def test_sleeve_state_fresh_is_honoured(tmp_path):
+    p = tmp_path / "s.json"
+    now = _frozen()
+    assert bil.write_sleeve_state(291, path=p, now=now) is True
+    assert bil.read_sleeve_state_qty(path=p, now=now) == 291
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    # the write always carries day + updated_at for the readers to expire it
+    assert raw["day"] == now.date().isoformat()
+    assert raw["updated_at"] and raw["updated_at"].endswith("+00:00")
+
+
+def test_sleeve_state_six_calendar_days_old_is_ignored(tmp_path):
+    p = tmp_path / "s.json"
+    now = _frozen()
+    assert bil.write_sleeve_state(291, path=p, day=_day_minus(now, 6)) is True
+    assert bil.read_sleeve_state_qty(path=p, now=now) == 0
+
+
+def test_sleeve_state_exactly_five_days_old_is_honoured(tmp_path):
+    p = tmp_path / "s.json"
+    now = _frozen()
+    assert bil.write_sleeve_state(291, path=p, day=_day_minus(now, 5)) is True
+    assert bil.read_sleeve_state_qty(path=p, now=now) == 291
+
+
+def test_sleeve_state_missing_day_is_ignored(tmp_path):
+    p = tmp_path / "s.json"
+    p.write_text('{"bil_symbol": "BIL", "bil_qty": 291}', encoding="utf-8")
+    assert bil.read_sleeve_state_qty(path=p, now=_frozen()) == 0
+
+
+def test_sleeve_state_malformed_day_is_ignored(tmp_path):
+    p = tmp_path / "s.json"
+    for bad in ("not-a-date", "2026-13-40", "", "   "):
+        p.write_text(json.dumps({"bil_symbol": "BIL", "bil_qty": 291,
+                                 "day": bad}), encoding="utf-8")
+        assert bil.read_sleeve_state_qty(path=p, now=_frozen()) == 0, bad
+
+
+def test_sleeve_state_freshness_helper_rules():
+    now = _frozen()
+    assert bil.sleeve_state_is_fresh(
+        {"bil_qty": 1, "day": now.date().isoformat()}, now=now)
+    assert bil.sleeve_state_is_fresh(
+        {"bil_qty": 1, "day": _day_minus(now, 5)}, now=now)
+    assert not bil.sleeve_state_is_fresh(
+        {"bil_qty": 1, "day": _day_minus(now, 6)}, now=now)
+    assert not bil.sleeve_state_is_fresh({"bil_qty": 1}, now=now)
+    assert not bil.sleeve_state_is_fresh(
+        {"bil_qty": 1, "day": "nope"}, now=now)
+    assert not bil.sleeve_state_is_fresh(None, now=now)
+
+
+def test_reconcile_writes_day_and_updated_at(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAPFADE_PARK_IDLE_IN_BIL", "1")
+    state_p = tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(state_p))
+    st = _st(tmp_path)
+    coid = bil.bil_client_order_id("buy", DAY, "park")
+    st.add_intent({"kind": "bil", "side": "buy", "symbol": "BIL",
+                   "qty": 291, "reason": "park", "client_order_id": coid,
+                   "day": DAY, "submitted": True})
+
+    class _B:
+        def order_by_client_id(self, c):
+            return {"status": "filled", "filled_qty": 291,
+                    "filled_avg_price": 91.5, "id": "o1"}
+    out = runner._reconcile_bil_fills(st, _B())
+    assert out["sleeve_state_written"] is True
+    raw = json.loads(state_p.read_text(encoding="utf-8"))
+    assert raw["bil_qty"] == 291
+    assert raw["day"] and raw["updated_at"]
+    # and the main-bot readers accept it
+    assert bil.read_sleeve_state_qty(path=state_p) == 291

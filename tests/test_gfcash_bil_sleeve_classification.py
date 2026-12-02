@@ -11,6 +11,7 @@ OWN; a missing/unreadable file leaves the main bot identical to main.
 """
 
 import json
+from datetime import date
 
 import pytest
 
@@ -94,7 +95,7 @@ def test_read_sleeve_cash_state(tmp_path, monkeypatch):
     p = tmp_path / "bil_sleeve_state.json"
     monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
     assert ap.read_sleeve_cash_state() == {}            # missing file
-    p.write_text('{"bil_symbol": "BIL", "bil_qty": 291}', encoding="utf-8")
+    _write(p, 291)
     assert ap.read_sleeve_cash_state() == {"BIL": 291}
     p.write_text("{broken", encoding="utf-8")
     assert ap.read_sleeve_cash_state() == {}            # unreadable
@@ -127,9 +128,20 @@ def _boom(*a, **k):
     raise AssertionError("get_orders must not be called for sleeve attribution")
 
 
-def _write(path, qty):
-    path.write_text(json.dumps({"bil_symbol": "BIL", "bil_qty": qty}),
-                    encoding="utf-8")
+_MISSING = object()
+
+
+def _fresh_day():
+    return date.today().isoformat()
+
+
+def _write(path, qty, day=None):
+    """Runner hand-off payload; a fresh ``day`` unless a test overrides it
+    or passes ``_MISSING`` to omit it."""
+    data = {"bil_symbol": "BIL", "bil_qty": qty}
+    if day is not _MISSING:
+        data["day"] = day if day is not None else _fresh_day()
+    path.write_text(json.dumps(data), encoding="utf-8")
 
 
 def test_bot_filled_steady_state_attributes_bil(tmp_path, monkeypatch):
@@ -176,3 +188,62 @@ def test_bot_other_holdings_unaffected(tmp_path, monkeypatch):
     assert out["by_symbol"]["AVTR"]["classification"] == ap.UNATTRIBUTED
     assert out["by_symbol"]["CMA"]["classification"] == ap.OWN
     assert out["long_term_book_mv"] == pytest.approx(10_711.23 + 1_507.39)
+
+
+# --- GFCASH-BIL staleness: readers expire the hand-off file ----------------
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+
+def _now(at="2026-11-10T15:00:00+00:00"):
+    return datetime.fromisoformat(at)
+
+
+def _write_day(path, qty, day, updated_at="2026-11-10T13:00:00+00:00"):
+    data = {"bil_symbol": "BIL", "bil_qty": qty, "updated_at": updated_at}
+    if day is not _MISSING:
+        data["day"] = day
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_sleeve_cash_state_freshness_rules():
+    now = _now()
+    assert ap.sleeve_cash_state_is_fresh(
+        {"day": now.date().isoformat()}, now=now)
+    assert ap.sleeve_cash_state_is_fresh(
+        {"day": (now.date() - timedelta(days=5)).isoformat()}, now=now)
+    assert not ap.sleeve_cash_state_is_fresh(
+        {"day": (now.date() - timedelta(days=6)).isoformat()}, now=now)
+    assert not ap.sleeve_cash_state_is_fresh({"bil_qty": 1}, now=now)
+    assert not ap.sleeve_cash_state_is_fresh({"day": "garbage"}, now=now)
+    assert not ap.sleeve_cash_state_is_fresh(None, now=now)
+
+
+def test_read_sleeve_cash_state_staleness(tmp_path, monkeypatch):
+    p = tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    now = _now()
+    _write_day(p, 291, now.date().isoformat())
+    assert ap.read_sleeve_cash_state(now=now) == {"BIL": 291}      # fresh
+    _write_day(p, 291, (now.date() - timedelta(days=5)).isoformat())
+    assert ap.read_sleeve_cash_state(now=now) == {"BIL": 291}      # = 5d
+    _write_day(p, 291, (now.date() - timedelta(days=6)).isoformat())
+    assert ap.read_sleeve_cash_state(now=now) == {}                # > 5d
+    _write_day(p, 291, _MISSING)
+    assert ap.read_sleeve_cash_state(now=now) == {}                # no day
+    _write_day(p, 291, "2026-13-40")
+    assert ap.read_sleeve_cash_state(now=now) == {}                # malformed
+
+
+def test_bot_sleeve_qty_drops_stale_or_missing_day(tmp_path, monkeypatch):
+    from src.core.smart_bot import SmartTradingBot
+    p = tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    bot = SmartTradingBot.__new__(SmartTradingBot)
+    # fresh file => attribution works end to end through the bot
+    _write_day(p, 291, datetime.now().date().isoformat())
+    assert bot.get_sleeve_cash_qty() == {"BIL": 291}
+    # stale / no day => no sleeve evidence, BIL stays unattributed
+    for day in ((datetime.now().date() - timedelta(days=6)).isoformat(),
+                _MISSING):
+        _write_day(p, 291, day)
+        assert bot.get_sleeve_cash_qty() == {}, day
