@@ -16,6 +16,20 @@ short; link files, not paragraphs.
   prefixes + runner SQLite DBs, read-only), ledger-proven ownership
   (FILLED rows only), position classification (OWN / SWING /
   UNATTRIBUTED; unattributed = untouchable but budget-counted).
+  GFCASH-BIL: a `SLEEVE` verdict for sleeve-owned cash instruments —
+  only `SLEEVE_SAFE_SYMBOLS` (BIL) qualify, proven by the runner's
+  read-only sleeve state file (`read_sleeve_cash_state` /
+  `sleeve_cash_qty`; env `GAPFADE_SLEEVE_BIL_STATE`, default
+  `/root/trading-data/gapfade-midcap-paper/bil_sleeve_state.json`,
+  payload `{"bil_symbol": "BIL", "bil_qty": N, "day": ...}`; order labels
+  are NOT evidence — once the BIL MOO fills the order is closed). Sleeve
+  qty is capped at min(file qty, broker qty), any excess is UNATTRIBUTED;
+  a sleeve symbol the main bot's ledger also proves is OWN instead (ledger
+  wins); sleeve market value is reported as `sleeve_mv` and is never part
+  of `long_term_book_mv`. Flag OFF / missing state file => no sleeve
+  verdicts, identical to main.
+  The state file is STALE (=> ignored) when `day` is missing/malformed or
+  older than 5 calendar days (America/New_York); `updated_at` is informational.
   `DEFAULT_SWING_ORDER_LABEL_PREFIXES` = `sl_short-` (C4), `rsi2-`
   (RSI(2)), `gf_mid-` (GAPFADE midcap). `normalize_swing_order_label_prefixes`
   widens a persisted value that exactly equals a superseded shipped default
@@ -199,6 +213,25 @@ short; link files, not paragraphs.
   unreadable); flag `GAPFADE_SKIP_OVERNIGHT_NEWS`
   (default ON, `--no-skip-overnight-news` off); tests
   `tests/test_gapfade_news_filter.py`),
+  `bil.py` (GFCASH-BIL: idle-cash parking in BIL, T-bill ETF; flag
+  `GAPFADE_PARK_IDLE_IN_BIL` default OFF, `GAPFADE_BIL_CASH_BUFFER_PCT`
+  default 3; park target = held BIL + floor((sleeve idle cash - buffer) /
+  price), so re-parking after exits uses cash net of BIL value, negative
+  idle cash sells BIL to fund, MOO sell funds buys first;
+  `kind="bil"` records never enter positions, the 3-name cap, exits,
+  stops or P&L; every order logs `BIL_ORDER`; sleeve BIL qty reported to
+  the main bot = min(broker BIL, sleeve ledger) and written by the runner
+  after reconcile to the read-only sleeve state file
+  (`write_sleeve_state`; env `GAPFADE_SLEEVE_BIL_STATE`, default
+  `<GAPFADE_MIDCAP_STATE_DIR|/root/trading-data/gapfade-midcap-paper>/bil_sleeve_state.json`,
+  atomic replace, never raises; consumed by the main bot's
+  `allocation_policy`, see the SLEEVE verdict above);
+  payload always carries `day` (NY trading date) + `updated_at` (UTC);
+  readers ignore it after 5 calendar days.
+  tests `tests/test_gapfade_bil.py` + `tests/test_gapfade_bil_fixes.py` +
+  `tests/test_gfcash_bil_sleeve_classification.py`),
+  after-close reconcile of BIL fills/partials into `kind="bil"` intents
+  (`execute_after_close` step 4b, `summary["bil"]`),
   `runner.py` (CLI, dry run default), `state.py`, `broker.py` (part-2
   boundary, stubs), `report_pnl.py` (real vs both shadows PnL from this
   trial's state.json; `--cost-bps` per side, default 27), `early_stop.py`
@@ -244,7 +277,11 @@ short; link files, not paragraphs.
 - GAPFADE midcap paper runner: /root/strat-gapfade (labels `gf_mid-*`;
   checkout with its own `.venv`; state under
   /root/trading-data/gapfade-midcap-paper). Attribution is order-label
-  only — no runner DB is configured for it.
+  only — no runner DB is configured for it. GFCASH-BIL exception: the
+  runner also writes `bil_sleeve_state.json` in that state dir (only when
+  `GAPFADE_PARK_IDLE_IN_BIL` is ON; absent otherwise), the sole evidence
+  the main bot uses for the BIL SLEEVE verdict — read-only, main bot
+  unchanged when missing.
 - RSI(2) runner: /root/deploy/rsi2-swing (labels `rsi2-*`; its
   logs/state.json contains unfilled dry-run shadow entries — do NOT
   trust for attribution).

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 import os
 import random
 import sys
@@ -62,6 +63,18 @@ def skip_overnight_news_enabled(override=None) -> bool:
     return True
 
 
+# GFCASH-BIL: park idle sleeve cash in BIL (T-bill ETF). DEFAULT OFF.
+# Unset / "" / "0" / "false" = today's behaviour exactly (no BIL orders,
+# no new event type, the pre-GFCASH-BIL code path).
+PARK_IDLE_IN_BIL_ENV = "GAPFADE_PARK_IDLE_IN_BIL"
+
+
+def park_idle_in_bil_enabled(override=None) -> bool:
+    """True only when GFCASH-BIL is explicitly switched ON (default OFF)."""
+    from experiments.gapfade_midcap_paper import bil as bil_mod
+    return bil_mod.park_idle_enabled(override)
+
+
 # --- injected inputs (part 2 supplies these from Alpaca PAPER) -----------
 @dataclass
 class MorningInputs:
@@ -76,6 +89,13 @@ class MorningInputs:
     vols: dict[str, float] = field(default_factory=dict)
     equity: float = 0.0
     buying_power: float = 0.0
+    # GFCASH-BIL (optional; None = the pre-GFCASH-BIL input, no parking).
+    # ``sleeve_cash`` is the sleeve's idle cash; when None the sleeve
+    # capital less the open exposure is used instead.
+    sleeve_cash: float | None = None
+    bil_shares_held: int = 0
+    bil_price: float | None = None
+    bil_reason: str | None = None      # 'repark' after settled exits
 
 
 @dataclass
@@ -103,6 +123,11 @@ class RealMorningInputs:
     equity: float = 0.0
     buying_power: float = 0.0
     sent_at: str | None = None
+    # GFCASH-BIL (None / 0 = no parking requested)
+    sleeve_cash: float | None = None
+    bil_shares_held: int = 0
+    bil_price: float | None = None
+    bil_reason: str | None = None
     _data: object = field(default=None, repr=False)
 
     def as_signal_inputs(self) -> MorningInputs:
@@ -117,7 +142,10 @@ class RealMorningInputs:
             all_expected_opens=dict(self.expected_open_all),
             earnings=self.earnings, eligible_clean=set(self.eligible_clean),
             vols=dict(self.vols), equity=self.equity,
-            buying_power=self.buying_power)
+            buying_power=self.buying_power,
+            sleeve_cash=self.sleeve_cash,
+            bil_shares_held=self.bil_shares_held,
+            bil_price=self.bil_price, bil_reason=self.bil_reason)
 
 
 @dataclass
@@ -381,11 +409,56 @@ def plan_morning(state: StateStore, inp: MorningInputs,
             })
             chosen.add(pick.symbol)
 
+    # 4. GFCASH-BIL (flag OFF by default): cash parking orders. Only when
+    #    the flag is ON or the caller supplied BIL fields; otherwise the
+    #    plan is byte-for-byte the pre-GFCASH-BIL one (no new keys used).
+    bil_orders: list[PlannedOrder] = []
+    bil_events: list[dict] = []
+    if (park_idle_in_bil_enabled()
+            or inp.bil_price is not None
+            or inp.sleeve_cash is not None
+            or int(inp.bil_shares_held or 0) > 0):
+        from experiments.gapfade_midcap_paper import bil as bil_mod
+        try:
+            sleeve = inp.sleeve_cash
+            if sleeve is None:
+                # sleeve idle cash = 30% cap - open gap-fade exposure -
+                # BIL market value already parked (BIL lives inside the cap)
+                exposure = open_notional(state, pos_map)
+                cap = bil_mod.sleeve_capital(inp.equity)
+                held_mv = 0.0
+                if inp.bil_price is not None:
+                    try:
+                        held_mv = (int(inp.bil_shares_held or 0)
+                                   * float(inp.bil_price))
+                    except (TypeError, ValueError):
+                        held_mv = 0.0
+                sleeve = (max(0.0, cap - exposure - max(0.0, held_mv))
+                          if exposure is not None else 0.0)
+            bp = bil_mod.plan(
+                day=day.isoformat(), sleeve_equity=bil_mod.sleeve_capital(
+                    inp.equity),
+                buying_power=inp.buying_power, sleeve_cash=sleeve,
+                buys=buys, sells=sells,
+                bil_shares_held=int(inp.bil_shares_held or 0),
+                bil_price=inp.bil_price,
+                sleeve_open_notional=open_notional(state, pos_map))
+            bil_orders = list(bp.get("orders") or [])
+            bil_events = list(bp.get("events") or [])
+        except Exception as exc:      # BIL never blocks gap-fade trading
+            print(f"morning: GFCASH-BIL plan failed "
+                  f"({type(exc).__name__}: {exc}); no BIL orders today",
+                  file=sys.stderr)
+            bil_orders, bil_events = [], [{
+                "event": "BIL_ORDER", "side": "buy", "shares": 0,
+                "reason": "plan_error", "day": day.isoformat()}]
+
     return {"day": day.isoformat(), "sells": sells, "buys": buys,
             "shadows": shadows, "candidates": candidates,
             "skipped": decision.skipped, "dropped_shadows": dropped,
             "news_filter_on": news_filter is not None,
-            "news_evidence": news_evidence}
+            "news_evidence": news_evidence,
+            "bil_orders": bil_orders, "bil_events": bil_events}
 
 
 def _call_news_filter(news_filter, symbols, day, trading_days, news_now):
@@ -539,10 +612,45 @@ def _log_intent(state: StateStore, order, fill: dict, *, day: str,
     return rec
 
 
+def _bil_order_exists(state: StateStore, broker, order) -> bool:
+    """True when this day's BIL order is already known (state or broker).
+
+    BIL client_order_ids are qty-independent, so a rerun with a changed
+    size reuses the same key and is recognised instead of placing a
+    second BIL order. Broker lookup failures are ignored (submit path
+    still dedupes through the key).
+    """
+    try:
+        if state.has_order_id(order.client_order_id):
+            return True
+        for rec in state.intents():
+            if (isinstance(rec, dict) and rec.get("kind") == "bil"
+                    and rec.get("client_order_id")
+                    == order.client_order_id
+                    and rec.get("submitted")):
+                return True
+        existing = None
+        for name in ("order_by_client_id", "get_order_by_client_id"):
+            if hasattr(broker, name):
+                existing = getattr(broker, name)(order.client_order_id)
+                break
+        return existing is not None
+    except Exception:
+        return False
+
+
 def execute_morning(state: StateStore, plan: dict, broker, data,
                     inp: RealMorningInputs, now=None,
                     started: float | None = None) -> int:
-    """Submit the morning OPG plan: SELLS first, then BUYS, all by 09:28 ET.
+    """Submit the morning OPG plan: BIL cash orders FIRST, then gap-fade
+    SELLS, then BUYS, all by 09:28 ET.
+
+    BIL orders are cash management only: they are recorded with
+    ``kind='bil'``, never counted as entries (``record_entry`` is never
+    called for them), and each one is logged to events.log as
+    ``BIL_ORDER``. A BIL order that cannot be submitted (after cutoff,
+    deadline guard, duplicate, missing data) is logged and skipped; the
+    gap-fade orders run exactly as before.
 
     Idempotent: a client_order_id already known to state (or already known
     to the broker) is never submitted again. Returns the number of orders
@@ -551,38 +659,47 @@ def execute_morning(state: StateStore, plan: dict, broker, data,
     delays = getattr(data, "delays", None) or {}
     day = plan["day"]
     submitted = 0
-    for order in list(plan.get("sells", [])) + list(plan.get("buys", [])):
+
+    def _submit_one(order, *, kind="real", counts_as_entry=False):
+        """Shared bookkeeping for one morning order; returns submitted/n."""
+        nonlocal submitted
         clock_now = _now(now)
         if not within_deadline(now):
             print(f"morning: 09:28 ET cutoff passed; {order.client_order_id} "
                   "NOT submitted", file=sys.stderr)
-            state.add_intent({"kind": "real", "side": order.side,
+            state.add_intent({"kind": kind, "side": order.side,
                               "symbol": order.symbol, "qty": order.qty,
                               "reason": order.reason,
                               "client_order_id": order.client_order_id,
                               "day": day, "submitted": False,
                               "missed": True, "note": "after_cutoff"})
-            continue
+            if kind == "bil":
+                _log_bil_event(plan, order, "after_cutoff")
+            return 0
         if started is not None and (clock_now.timestamp() - started
                                     >= 8 * 60):
             print(f"morning: deadline guard; {order.client_order_id} NOT "
                   "submitted", file=sys.stderr)
-            continue
+            if kind == "bil":
+                _log_bil_event(plan, order, "deadline_guard")
+            return 0
         if state.has_order_id(order.client_order_id):
             print(f"skip duplicate {order.client_order_id}", file=sys.stderr)
-            continue
+            return 0
         delay = delays.get(order.symbol)
         if delay:
             print(f"morning: {order.symbol} expected open unavailable "
                   f"({delay}); order not submitted", file=sys.stderr)
             state.record_order_id(order.client_order_id)
-            state.add_intent({"kind": "real", "side": order.side,
+            state.add_intent({"kind": kind, "side": order.side,
                               "symbol": order.symbol, "qty": order.qty,
                               "reason": order.reason,
                               "client_order_id": order.client_order_id,
                               "day": day, "submitted": False,
                               "missed": True, "note": f"data:{delay}"})
-            continue
+            if kind == "bil":
+                _log_bil_event(plan, order, f"data:{delay}")
+            return 0
 
         # idempotency for a rerun after a crash: ask the broker whether this
         # key was already accepted (plan builders may not carry the map)
@@ -601,7 +718,14 @@ def execute_morning(state: StateStore, plan: dict, broker, data,
             resp = existing
         state.record_order_id(order.client_order_id)
 
-        if order.side == "buy":
+        if kind == "bil":
+            _log_intent(
+                state, order, _fill(resp), day=day, kind="bil",
+                expected_open=order.price_ref,
+                intended_size=(order.qty * order.price_ref)
+                if order.price_ref else None)
+            _log_bil_event(plan, order, order.reason)
+        elif order.side == "buy":
             pc = inp.prior_close.get(order.symbol)
             _log_intent(
                 state, order, _fill(resp), day=day, prior_close=pc,
@@ -609,14 +733,107 @@ def execute_morning(state: StateStore, plan: dict, broker, data,
                 gap=(order.price_ref / pc - 1.0) if pc else None,
                 intended_size=(order.qty * order.price_ref)
                 if order.price_ref else None)
-            state.record_entry(day, 1)
+            if counts_as_entry:
+                state.record_entry(day, 1)
             _log_shadows(state, plan, order, inp, day)
         else:
             _log_intent(state, order, _fill(resp), day=day,
                         expected_open=order.price_ref)
-    # every shadow the plan produced is logged once, even if its real order
-    # could not be submitted (the shadow set stays exactly two per signal)
+        return 1
+
+    # BIL cash orders first (they fund the gap-fade buys), then the
+    # gap-fade sells, then the buys -- identical to the pre-GFCASH-BIL
+    # order otherwise.
+    for order in list(plan.get("bil_orders") or []):
+        if _bil_order_exists(state, broker, order):
+            print(f"skip duplicate {order.client_order_id} (broker BIL "
+                  "order already placed today)", file=sys.stderr)
+            state.record_order_id(order.client_order_id)
+            continue
+        try:
+            _submit_one(order, kind="bil")
+        except Exception as exc:      # BIL must NEVER block gap-fade orders
+            print(f"morning: GFCASH-BIL submit {order.client_order_id} "
+                  f"failed ({type(exc).__name__}: {exc}); continuing",
+                  file=sys.stderr)
+            state.add_intent({"kind": "bil", "side": order.side,
+                              "symbol": order.symbol, "qty": order.qty,
+                              "reason": order.reason,
+                              "client_order_id": order.client_order_id,
+                              "day": day, "submitted": False,
+                              "missed": True, "note": "submit_error"})
+            _log_bil_event(plan, order, "submit_error")
+    for order in list(plan.get("sells", [])):
+        _submit_one(order, kind="real")
+    for order in list(plan.get("buys", [])):
+        _submit_one(order, kind="real", counts_as_entry=True)
+
+    # BIL events that describe a skip decided in planning (no order to
+    # submit) are logged exactly once per day here; each BIL order that
+    # was submitted (or skipped at submit time) already logged its own.
+    if plan.get("bil_events"):
+        _seen = set()
+        submitted_bil = {
+            r.get("client_order_id") for r in state.intents()
+            if isinstance(r, dict) and r.get("kind") == "bil"
+            and r.get("submitted")}
+        for ev in plan["bil_events"]:
+            if ev.get("client_order_id") and \
+                    ev.get("client_order_id") in submitted_bil:
+                continue
+            key = (ev.get("event"), ev.get("side"), ev.get("shares"),
+                   ev.get("reason"), ev.get("day"))
+            if key in _seen:
+                continue
+            _seen.add(key)
+            e = dict(ev)
+            _register_bil_event(plan, e)
+    # Persist now: a later crash (or a BIL logging problem) can never lose
+    # the gap-fade orders/records already made in this pass.
+    state.save()
     return submitted
+
+
+# --- GFCASH-BIL event log -------------------------------------------------
+def _event_key(ev: dict) -> tuple:
+    return (ev.get("event"), ev.get("side"), ev.get("shares"),
+            ev.get("reason"), ev.get("day"), ev.get("client_order_id"),
+            ev.get("detail"))
+
+
+def _register_bil_event(plan: dict, ev: dict) -> None:
+    """Remember a BIL event so _flush_bil_events writes it exactly once."""
+    seen = plan.setdefault("_bil_event_keys", set())
+    key = _event_key(ev)
+    if key in seen:
+        return
+    seen.add(key)
+    plan.setdefault("_bil_events_to_log", []).append(ev)
+
+
+def _flush_bil_events(state: StateStore, plan: dict, pass_name: str,
+                      ts: str) -> int:
+    """Write every pending BIL_ORDER event to events.log; returns the count.
+
+    Called by the real morning pass AFTER execute_morning so one line per
+    BIL order/skip reaches events.log (event type ``BIL_ORDER`` only).
+    """
+    evs = plan.pop("_bil_events_to_log", []) or []
+    for ev in evs:
+        body = {k: v for k, v in ev.items()
+                if k not in ("event", "day")}
+        body["event"] = "BIL_ORDER"
+        log_event(state, pass_name, plan.get("day", ""), ts, **body)
+    plan.pop("_bil_event_keys", None)
+    return len(evs)
+
+
+def _log_bil_event(plan: dict, order, detail: str) -> None:
+    """Queue ONE BIL_ORDER log line for a submitted/skipped BIL order."""
+    _register_bil_event(plan, {
+        "event": "BIL_ORDER", "side": order.side, "shares": int(order.qty),
+        "reason": order.reason, "day": plan.get("day"),
+        "client_order_id": order.client_order_id, "detail": detail})
 
 
 def _log_shadows(state: StateStore, plan: dict, order, inp: RealMorningInputs,
@@ -649,6 +866,91 @@ def _log_shadows(state: StateStore, plan: dict, order, inp: RealMorningInputs,
             "note": None if price else "no_official_open_yet",
         }
         state.add_shadow(rec)
+
+
+def _reconcile_bil_fills(state: StateStore, broker) -> dict:
+    """Settle today's BIL orders with the BROKER's fills (incl. partials).
+
+    BIL is cash management, never a gap-fade position: every ``kind='bil'``
+    intent is looked up once and its real filled qty / avg price recorded,
+    so tomorrow's ``bil_qty`` (and every funding sale, capped at the held
+    qty) reads what the broker actually did -- a partial fill is a smaller
+    holding, a cancel is no holding. BIL is never recorded as a position.
+
+    Hand-off file (flag ON only): writes the sleeve BIL qty for the main bot
+    with the trading ``day`` (America/New_York) and ``updated_at``; a flag
+    OFF pass never writes it. Readers ignore a missing/older-than-5-days
+    ``day`` (bil.sleeve_state_is_fresh), so turning the flag off lets the
+    file expire instead of shielding BIL forever.
+    Idempotent: intents with a known fill are left alone, and a lookup
+    failure only leaves the record for the next pass.
+    """
+    out = {"settled": 0, "filled": 0, "partial": 0, "missed": 0}
+    for rec in list(state.intents()):
+        if not isinstance(rec, dict) or rec.get("kind") != "bil":
+            continue
+        if rec.get("fill_price") and not rec.get("missed"):
+            continue                       # a fill is already recorded
+        coid = rec.get("client_order_id")
+        if not rec.get("submitted") or not coid:
+            out["missed"] += 1             # rejected / never sent
+            continue
+        if not hasattr(broker, "order_by_client_id"):
+            continue
+        try:
+            order = broker.order_by_client_id(coid)
+        except Exception as exc:           # lookup failure: retry next pass
+            print(f"after_close: BIL fill lookup {coid} failed ({exc})",
+                  file=sys.stderr)
+            continue
+        fill = _fill(order)
+        if not fill.get("order_status") and rec.get("fill_price"):
+            continue                       # nothing new, keep the record
+        rec["order_status"] = fill["order_status"]
+        rec["fill_qty"] = fill["filled_qty"]
+        rec["fill_price"] = fill["fill_price"]
+        rec["fill_time"] = fill["fill_time"]
+        rec["order_id"] = fill["order_id"] or rec.get("order_id")
+        rec["missed"] = bool(fill["missed"])
+        intended = int(rec.get("qty") or 0)
+        filled = int(fill.get("filled_qty") or 0)
+        if filled >= intended > 0:
+            out["filled"] += 1
+        elif filled > 0:
+            out["partial"] += 1
+        elif fill.get("missed"):
+            out["missed"] += 1
+        out["settled"] += 1
+    if out["settled"]:
+        try:
+            from experiments.gapfade_midcap_paper import bil as bil_mod
+            out["bil_held"] = bil_mod.bil_qty(state.intents())
+        except Exception:
+            pass
+    if _bil_parking_enabled_for_state():
+        # read-only hand-off for the main bot: what the sleeve holds now
+        # (sleeve-ledger evidence; the main bot additionally caps it at the
+        # broker BIL qty). Missing file => the main bot treats it as 0.
+        # Fixed path (state.py's resolve_state_dir convention) so the main
+        # bot can find it without knowing our --state-dir override.
+        try:
+            from experiments.gapfade_midcap_paper import bil as bil_mod
+            qty = bil_mod.bil_qty(state.intents())
+            out["sleeve_state_qty"] = qty
+            out["sleeve_state_written"] = bil_mod.write_sleeve_state(
+                qty, day=_now().date().isoformat())
+        except Exception as exc:
+            print(f"after_close: sleeve BIL state write failed ({exc})",
+                  file=sys.stderr)
+    return out
+
+
+def _bil_parking_enabled_for_state() -> bool:
+    try:
+        from experiments.gapfade_midcap_paper import bil as bil_mod
+        return bool(bil_mod.park_idle_enabled())
+    except Exception:
+        return False
 
 
 def execute_after_close(state: StateStore, plan: dict, broker, data,
@@ -742,6 +1044,9 @@ def execute_after_close(state: StateStore, plan: dict, broker, data,
 
     # 4. tomorrow morning's deferred exits
     state.data["pending_exits"] = list(plan.get("pending_exits", []))
+
+    # 4b. GFCASH-BIL fills / partial fills -> the ledger (never a position)
+    summary["bil"] = _reconcile_bil_fills(state, broker)
 
     # 5. shadows
     sh = settle_shadows(state, data, day, inp.trading_days, bars)
@@ -939,7 +1244,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _print_plan(plan: dict) -> None:
     print(f"day={plan['day']}  sells={len(plan['sells'])} "
-          f"buys={len(plan['buys'])} shadows={len(plan['shadows'])}")
+          f"buys={len(plan['buys'])} shadows={len(plan['shadows'])}"
+          + (f" bil={len(plan.get('bil_orders') or [])}"
+             if plan.get("bil_orders") else ""))
+    for o in plan.get("bil_orders") or []:
+        print(f"  BIL(OPG)  {o.side} {o.symbol} qty={o.qty} "
+              f"reason={o.reason} ref={o.price_ref} "
+              f"coid={o.client_order_id}")
     for o in plan["sells"]:
         print(f"  SELL(OPG) {o.symbol} qty={o.qty} reason={o.reason} "
               f"ref={o.price_ref} coid={o.client_order_id}")
@@ -1096,17 +1407,44 @@ def _build_real_morning(args, state, client, now,
     opens = data.expected_open(day)
     vols = data.vols(day, universe)
     atr = {s: data.atr14(s, day) for s in universe}
-    returns = None
+    account = None
     try:
+        account = client.account() or {}
         returns = {
-            "equity": float(client.account().get("equity") or 0.0),
-            "buying_power": float(client.account().get("buying_power") or 0.0),
+            "equity": float(account.get("equity") or 0.0),
+            "buying_power": float(account.get("buying_power") or 0.0),
+            "cash": float(account.get("cash") or 0.0),
         }
     except Exception as exc:
         print(f"morning: account fetch failed ({exc}); sizing will skip all "
               "entries", file=sys.stderr)
-        returns = {"equity": 0.0, "buying_power": 0.0}
+        returns = {"equity": 0.0, "buying_power": 0.0, "cash": 0.0}
+        account = None
     clean = set(data.eligible_clean(day, calendar))
+    bil_fields = {}
+    if park_idle_in_bil_enabled():
+        from experiments.gapfade_midcap_paper import bil as bil_mod
+        # BIL quote: a snapshot for the cash instrument ONLY -- it is never
+        # added to the universe, bars or candidates.
+        bil_price = data.quote_price(bil_mod.BIL_SYMBOL)
+        broker_bil = 0
+        try:
+            pos = client.position(bil_mod.BIL_SYMBOL)
+            if isinstance(pos, dict) and pos.get("qty") not in (None, ""):
+                broker_bil = max(0, int(float(pos["qty"])))
+        except Exception as exc:
+            print(f"morning: BIL position lookup failed ({exc}); using "
+                  "the ledger", file=sys.stderr)
+            broker_bil = None
+        bil_fields = _real_bil_fields(
+            state, returns["equity"], bil_price=bil_price,
+            account=account, account_returns=returns,
+            broker_bil_held=broker_bil)
+        log_event(state, "morning", day, _now(now).isoformat(),
+                  bil_parking="on", bil_held=bil_fields["bil_shares_held"],
+                  bil_price=bil_fields["bil_price"],
+                  sleeve_cash=bil_fields["sleeve_cash"],
+                  bil_reason=bil_fields["bil_reason"])
     return RealMorningInputs(
         day=day, trading_days=_trading_days(client, day),
         universe=universe, prior_close=prior,
@@ -1115,7 +1453,72 @@ def _build_real_morning(args, state, client, now,
         earnings=calendar, eligible_clean=clean, vols=vols,
         atr14={s: v for s, v in atr.items() if v is not None},
         equity=returns["equity"], buying_power=returns["buying_power"],
-        sent_at=_now(now).isoformat(), _data=data)
+        sent_at=_now(now).isoformat(), _data=data, **bil_fields)
+
+
+def _real_bil_fields(state: StateStore, equity: float,
+                     bil_price: float | None = None, account=None,
+                     account_returns=None, broker_bil_held=None) -> dict:
+    """GFCASH-BIL inputs for the real morning pass (flag ON only).
+
+    sleeve_cash  = the sleeve's idle cash: sleeve capital (30% of PAPER
+                   equity) minus current GAPFADE open notional minus the
+                   market value of BIL already parked (BIL lives inside
+                   the cap), never more than the REAL account cash less
+                   the cash buffer -- margin is never used. Fail-closed:
+                   unknown exposure => 0 cash (no park, no funding);
+    bil_price    = BIL pre-market print (snapshot, NOT a universe member);
+    held         = the BROKER's BIL position when readable (attribute-only
+                   sleeve orders can move it), else submitted BIL fills;
+    bil_reason   = 'repark' when BIL is held below the park target after a
+                   settled exit freed cash (derived from holdings, not
+                   from the last intent's side).
+    """
+    from experiments.gapfade_midcap_paper import bil as bil_mod
+    exposure = open_notional(state)
+    cap = bil_mod.sleeve_capital(equity)
+    held = bil_mod.bil_qty(state.intents(), broker_held=broker_bil_held)
+    price = None
+    try:
+        price = float(bil_price) if bil_price is not None else None
+        if price is not None and not (math.isfinite(price) and price > 0):
+            price = None
+    except (TypeError, ValueError):
+        price = None
+    if exposure is not None:
+        cap_idle = max(0.0, cap - exposure - held * (price or 0.0))
+    else:
+        cap_idle = 0.0
+    cash = cap_idle
+    rets = account_returns or {}
+    acct_cash = rets.get("cash")
+    if acct_cash is None and isinstance(account, dict):
+        try:
+            acct_cash = float(account.get("cash") or 0.0)
+        except (TypeError, ValueError):
+            acct_cash = None
+    if acct_cash is not None:
+        try:
+            real_cash = max(0.0, float(acct_cash))
+        except (TypeError, ValueError):
+            real_cash = 0.0
+        real_cash = max(0.0, real_cash - bil_mod.cash_buffer(
+            real_cash, bil_mod.cash_buffer_pct()))
+        cash = min(cash, real_cash)
+    # reason: exits settled and freed cash but BIL is not re-parked yet
+    reason = None
+    target = (bil_mod._whole_floor(cash, price)
+              if price is not None else None)
+    if held > 0 or any(
+            isinstance(r, dict) and r.get("kind") == "bil"
+            and str(r.get("side", "")).lower() == "sell"
+            and r.get("fill_price") for r in state.intents()):
+        if target is not None and target > held:
+            reason = "repark"
+        elif target is None:
+            reason = "repark"
+    return {"sleeve_cash": cash, "bil_shares_held": held,
+            "bil_price": price, "bil_reason": reason}
 
 
 def _build_real_after_close(args, state, client, now) -> RealAfterCloseInputs:
@@ -1254,14 +1657,21 @@ def _run_real(args, pass_name, state, now, execute: bool) -> int:
             return 0
         n = execute_morning(state, plan, broker_mod.make_broker(
             args, client=client), inp._data, inp, now=now)
+        n_bil = _flush_bil_events(state, plan, "morning",
+                                  _now(now).isoformat())
         state.record_pass(plan["day"], "morning", _now(now).isoformat())
         state.save()
+        extra = {}
+        if plan.get("bil_orders") or plan.get("bil_events"):
+            extra = {"bil_orders": len(plan.get("bil_orders") or []),
+                     "bil_events": n_bil}
         log_event(state, "morning", plan["day"], _now(now).isoformat(),
                   submitted=n, sells=len(plan["sells"]),
                   buys=len(plan["buys"]), shadows=len(plan["shadows"]),
                   news_filter_on=bool(plan.get("news_filter_on")),
                   skipped=plan.get("skipped", {}),
-                  dropped_shadows=plan.get("dropped_shadows", []))
+                  dropped_shadows=plan.get("dropped_shadows", []),
+                  **extra)
         print(f"morning: submitted {n} OPG order(s); state saved")
         return 0
 

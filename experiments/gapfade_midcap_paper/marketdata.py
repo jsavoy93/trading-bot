@@ -24,6 +24,7 @@ Nothing in this module places orders. `quotes`/`bars` are fetched once per
 
 from __future__ import annotations
 
+import sys
 from datetime import date, timedelta
 
 from experiments.gapfade_midcap_paper import membership, rules
@@ -81,6 +82,30 @@ class AlpacaMarketData:
             if before:
                 out[sym] = before[-1]["close"]
         return out
+
+    def quote_price(self, symbol: str) -> float | None:
+        """Last pre-market print for ONE symbol (same snapshot semantics as
+        ``expected_open``), but never part of the universe/bars members.
+
+        Used for cash-management instruments (BIL) that the sleeve trades
+        but must never see as a candidate.
+        """
+        sym = str(symbol).upper()
+        try:
+            snaps = self.client.snapshot_prices([sym]) or {}
+        except Exception as exc:
+            print(f"marketdata: snapshot for {sym} failed ({exc})",
+                  file=sys.stderr)
+            return None
+        snap = snaps.get(sym) or {}
+        lt = snap.get("latestTrade") or {}
+        mb = snap.get("minuteBar") or {}
+        price = lt.get("p") if lt.get("p") is not None else mb.get("c")
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            return None
+        return price if price > 0 else None
 
     def expected_open(self, day: str) -> dict[str, float]:
         day_s = rules.parse_date(day).isoformat()

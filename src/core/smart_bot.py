@@ -3,6 +3,7 @@ Enhanced trading bot with simple REST API database integration.
 Works around package conflicts by using direct HTTP requests.
 """
 import os
+import json
 import shutil
 import importlib
 import time
@@ -5428,8 +5429,43 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             )
         return 0.0
 
+    def get_sleeve_cash_qty(self) -> dict:
+        """Quantities a swing sleeve proves it holds as CASH (GFCASH-BIL).
+
+        Evidence is the sleeve runner's own read-only state file (written
+        after each fill reconcile), NOT open orders: a filled BIL MOO has
+        no resting order left, so order labels go silent exactly when the
+        position exists. A missing/unreadable file, or a symbol outside
+        :data:`allocation_policy.SLEEVE_SAFE_SYMBOLS`, yields nothing --
+        the main bot is then identical to main (BIL stays unattributed,
+        untouchable and budget-counted). Attribution is further capped at
+        the broker qty in :func:`classify_positions`.
+
+        Staleness (GFCASH-BIL): the file must carry a ``day`` (trading
+        date) no older than 5 calendar days; a missing or stale ``day``
+        is treated as no file (0 sleeve BIL), which neutralizes the last
+        value left behind after the flag is turned off.
+        """
+        try:
+            with open(allocation_policy.sleeve_cash_state_path(),
+                      "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except Exception as e:
+            logging.warning(
+                f"⚠️ Allocation: sleeve cash state unreadable ({e})")
+            return {}
+        try:
+            if not allocation_policy.sleeve_cash_state_is_fresh(payload):
+                return {}   # stale / no day => same as no file
+            return allocation_policy.sleeve_cash_qty(
+                allocation_policy.bil_qty_from_payload(payload))
+        except Exception as e:
+            logging.warning(
+                f"⚠️ Allocation: sleeve attribution skipped ({e})")
+            return {}
+
     def get_position_ownership(self, force_refresh: bool = False) -> Dict[str, Any]:
-        """Classify every broker position: own / swing / unattributed."""
+        """Classify every broker position: own / swing / unattributed / sleeve."""
         swing_symbols = self.get_swing_runner_symbols(force_refresh=force_refresh)
         own_net = self._ledger_own_net_qty(force_refresh=force_refresh)
         try:
@@ -5437,8 +5473,11 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         except Exception as e:
             logging.warning(f"⚠️ Allocation: could not read positions: {e}")
             return {"by_symbol": {}, "own_mv": 0.0, "swing_mv": 0.0,
-                    "unattributed_mv": 0.0, "long_term_book_mv": 0.0}
-        return allocation_policy.classify_positions(positions, own_net, swing_symbols)
+                    "unattributed_mv": 0.0, "sleeve_mv": 0.0,
+                    "long_term_book_mv": 0.0}
+        sleeve_qty = self.get_sleeve_cash_qty()
+        return allocation_policy.classify_positions(
+            positions, own_net, swing_symbols, sleeve_qty=sleeve_qty)
 
     def get_allocation_budget_view(self) -> Optional[Dict[str, Any]]:
         """Snapshot of the REBAL-40-50-10 budget math (read-only).

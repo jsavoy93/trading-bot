@@ -219,3 +219,90 @@ def pytest_collection_modifyitems(config, items):
         # Auto-mark tests that import brokerage as brokerage tests
         if 'brokerage' in item.nodeid.lower():
             item.add_marker(pytest.mark.brokerage)
+
+
+# --- GFCASH-BIL test isolation -------------------------------------------
+# The runner's BIL hand-off file defaults to
+# /root/trading-data/gapfade-midcap-paper/bil_sleeve_state.json -- the LIVE
+# path the main paper bot reads. Every gapfade/gfcash BIL test gets those
+# state paths redirected into a per-test tmp dir, and a guard snapshots the
+# live data root (read-only) so a leak fails the test instead of touching it.
+GAPFADE_TEST_FILES = (
+    "test_gapfade_bil.py",
+    "test_gapfade_bil_fixes.py",
+    "test_gfcash_bil_sleeve_classification.py",
+)
+LIVE_DATA_ROOT = "/root/trading-data"
+LIVE_DATA_FILES = (
+    "gapfade-midcap-paper/bil_sleeve_state.json",
+)
+
+
+def _live_data_snapshot():
+    """Read-only snapshot of the live data root (never creates anything).
+
+    {relpath: (size, mtime_ns)} for every entry (recursive, skipping the
+    live SQLite DB + its side files, which the paper bot writes constantly),
+    plus the presence marker for the dirs themselves.
+    """
+    snap = {}
+    root = LIVE_DATA_ROOT
+    try:
+        os.stat(root)
+    except OSError:
+        return {"<root>": None}
+    snap["<root>"] = None
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_dir = os.path.relpath(dirpath, root)
+        if rel_dir != ".":
+            snap[rel_dir + "/"] = None
+        for name in sorted(filenames):
+            if name.endswith(("-wal", "-shm")):
+                continue
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            snap[os.path.relpath(full, root)] = (st.st_size, st.st_mtime_ns)
+    return snap
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gapfade_state_paths(request, monkeypatch, tmp_path):
+    """Redirect every state/data path the gapfade BIL suite can resolve.
+
+    Env vars covered: ``GAPFADE_SLEEVE_BIL_STATE`` (the hand-off file the
+    main bot reads), ``GAPFADE_MIDCAP_STATE_DIR`` (runner StateStore dir and
+    the default skin of ``bil.sleeve_state_path``). Guard: the live data
+    root is snapshotted before/after and must be byte-identical.
+    """
+    name = Path(str(request.node.fspath)).name if request.node else ""
+    if name not in GAPFADE_TEST_FILES:
+        yield
+        return
+    state_dir = tmp_path / "gapfade-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE",
+                       str(state_dir / "bil_sleeve_state.json"))
+    monkeypatch.setenv("GAPFADE_MIDCAP_STATE_DIR", str(state_dir))
+    before = _live_data_snapshot()
+    yield
+    after = _live_data_snapshot()
+    changed = sorted(k for k in set(before) | set(after)
+                     if before.get(k) != after.get(k))
+    assert not changed, f"tests touched LIVE {LIVE_DATA_ROOT}: {changed}"
+
+
+def test_gfcash_bil_guard_live_data_untouched(monkeypatch, tmp_path):
+    """Guard: a BIL state write during a gapfade test lands in tmp, not live."""
+    from experiments.gapfade_midcap_paper import bil as bil_mod
+    before = _live_data_snapshot()
+    target = bil_mod.sleeve_state_path()
+    assert not str(target).startswith(LIVE_DATA_ROOT), target
+    assert bil_mod.write_sleeve_state(3) is True
+    assert target.exists() and str(target).startswith(str(tmp_path))
+    for rel in LIVE_DATA_FILES:
+        assert not os.path.exists(os.path.join(LIVE_DATA_ROOT, rel)), rel
+    assert _live_data_snapshot() == before
