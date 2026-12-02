@@ -414,6 +414,37 @@ def bil_qty_from_payload(raw) -> Dict[str, int]:
     return sleeve_cash_qty({sym: n})
 
 
+SLEEVE_STATE_MISSING = "missing"
+SLEEVE_STATE_OK = "ok"
+SLEEVE_STATE_CORRUPT = "corrupt"
+
+
+def read_sleeve_cash_state_with_status(now=None):
+    """Same as :func:`read_sleeve_cash_state`, plus the file's status.
+
+    Returns ``(qty_map, status)`` where status is
+    :data:`SLEEVE_STATE_MISSING` (no file -- the normal flag-OFF state),
+    :data:`SLEEVE_STATE_CORRUPT` (the file exists but cannot be read/parsed)
+    or :data:`SLEEVE_STATE_OK`. Never raises; a missing file is silent.
+    """
+    try:
+        with open(sleeve_cash_state_path(), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}, SLEEVE_STATE_MISSING
+    except Exception:
+        return {}, SLEEVE_STATE_CORRUPT
+    return bil_qty_from_fresh_payload(raw, now=now), SLEEVE_STATE_OK
+
+
+def bil_qty_from_fresh_payload(raw, now=None) -> Dict[str, int]:
+    """Sanitized ``{symbol: qty}`` from a payload, or ``{}`` when stale."""
+    if not isinstance(raw, dict) or not sleeve_cash_state_is_fresh(
+            raw, now=now):
+        return {}
+    return bil_qty_from_payload(raw)
+
+
 def read_sleeve_cash_state(now=None) -> Dict[str, int]:
     """Read the sleeve cash state file -> ``{symbol: qty}`` (empty on error).
 
