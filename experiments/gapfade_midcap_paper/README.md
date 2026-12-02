@@ -220,6 +220,36 @@ treated as unreadable and fails closed (the name is skipped). The yfinance leg
 is also bounded per call: `YF_CALL_TIMEOUT_S = 20` s (daemon thread + join; a
 timeout counts as unreadable).
 
+## Cash parking in BIL (GFCASH-BIL, paper only)
+
+Park the sleeve's **idle cash** in BIL (1-3 month T-bill ETF) between
+gap-fade trades. BIL is cash management, never a gap-fade position.
+
+- `GAPFADE_PARK_IDLE_IN_BIL` — **default OFF** (unset / empty / `0` /
+  `false` = today's behaviour byte for byte: no BIL orders, no new events).
+  `1` / `true` / `yes` / `on` turns parking on.
+- `GAPFADE_BIL_CASH_BUFFER_PCT` — percent of idle cash kept in cash, default
+  `3` (0-100; anything else falls back to 3).
+
+When ON: park target = idle cash - buffer, whole shares, MOO at the open.
+On a morning with gap-fade buys, a BIL MOO **sell** is submitted **first**,
+sized to cover the buys beyond the buffer; the buys themselves are never
+skipped or shrunk (buffer + cash fund them exactly as before) and a failed
+or short BIL sale only logs a warning. After exits settle, the freed cash is
+re-parked at the next open. BIL lives inside the sleeve's 30% capital, is
+excluded from the 3-name cap, entries, exits, stops and P&L, and every BIL
+order is written to `events.log` as `BIL_ORDER` (side, shares, reason).
+Without a BIL quote at decision time the park/re-park is skipped (gap-fade
+trading is never blocked).
+
+```bash
+# default: OFF (identical to pre-GFCASH-BIL)
+python experiments/gapfade_midcap_paper/runner.py --dry-run
+# parking ON, 5% buffer, dry run
+GAPFADE_PARK_IDLE_IN_BIL=1 GAPFADE_BIL_CASH_BUFFER_PCT=5 \
+  python experiments/gapfade_midcap_paper/runner.py --dry-run
+```
+
 ## Dry run and refresh
 
 `--dry-run` is the default and places **zero** orders (state is still read,

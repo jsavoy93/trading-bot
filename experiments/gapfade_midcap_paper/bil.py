@@ -183,9 +183,10 @@ def sleeve_floor_breach(sleeve_open_notional: float | None,
     """True when funding gap-fade buys from BIL cash would breach the
     30% sleeve cap. FAIL-CLOSED: an unreadable exposure is a breach."""
     try:
-        return (sleeve_open_notional is None
-                or float(sleeve_open_notional) + float(bil_value)
-                > sleeve_equity + 1e-9)
+        if sleeve_open_notional is None:
+            return True
+        return not (float(sleeve_open_notional) + float(bil_value)
+                    <= sleeve_equity + 1e-9)
     except (TypeError, ValueError):
         return True
 
@@ -214,7 +215,10 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
 
     def _ev(side, shares, reason, **extra):
         rec = {"event": BIL_EVENT, "side": side, "shares": int(shares),
-               "reason": reason, "day": str(day)}
+               "reason": reason, "day": str(day),
+               "client_order_id": (bil_client_order_id(side, day, reason,
+                                                       shares)
+                                   if int(shares) > 0 else None)}
         rec.update(extra)
         return rec
 
@@ -229,14 +233,6 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
     buys = list(buys or [])
     if buys:
         # --- funding sell --------------------------------------------------
-        if sleeve_floor_breach(sleeve_open_notional, equity,
-                               held * (price or 0.0)):
-            return {"orders": [], "buffer": buffer, "target_shares": 0,
-                    "cash": cash,
-                    "events": [_ev("sell", 0, "funding",
-                                   note="sleeve exposure at/over the 30% "
-                                        "cap; BIL sale skipped so it can "
-                                        "never push the sleeve past it")]}
         buy_total = 0.0
         for b in buys:
             q = int(getattr(b, "qty", 0) or 0)
@@ -254,6 +250,19 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                 continue
         headroom = max(0.0, cash - buffer)
         needed = max(0.0, buy_total - headroom)
+        # FAIL-CLOSED 30% cap: this morning's funding sale + the open
+        # exposure must stay inside the sleeve (only relevant when we
+        # actually have to sell BIL; a covered morning never touches it).
+        if needed > 0 and sleeve_floor_breach(
+                sleeve_open_notional, equity,
+                held * (price or 0.0) if quotes_ok else 0.0):
+            return {"orders": [], "buffer": buffer, "target_shares": 0,
+                    "cash": cash, "buy_total": buy_total,
+                    "cash_needed": needed,
+                    "events": [_ev("sell", 0, "funding",
+                                   note="sleeve exposure at/over the 30% "
+                                        "cap; BIL sale skipped so it can "
+                                        "never push the sleeve past it")]}
         if not quotes_ok:
             return {"orders": [], "buffer": buffer, "target_shares": None,
                     "cash": cash, "buy_total": buy_total, "cash_needed":
@@ -287,7 +296,10 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                     "repark_no_quote",
                     note="no BIL quote at decision time; park skipped")]}
     target = _whole_floor(max(0.0, cash - buffer), price)
-    target = min(target, _whole_floor(equity, price))
+    # sleeve capital only bounds the park when cash is NOT the sleeve's own
+    # idle cash; inside sleeve cash the order loop below caps at cash.
+    if sleeve_cash is None:
+        target = min(target, _whole_floor(equity, price))
     excess = max(0, target - held)
     if excess <= 0:
         return {"orders": [], "buffer": buffer, "target_shares": target,
@@ -330,3 +342,18 @@ def sleeve_capital(equity: float) -> float:
         return max(0.0, float(equity or 0.0) * frac)
     except (TypeError, ValueError):
         return 0.0
+
+
+def repark_plan(*, day: str, sleeve_equity: float, sleeve_cash: float,
+                bil_shares_held: int = 0, bil_price: float | None,
+                buffer_pct: float | None = None) -> dict:
+    """Re-park freed cash after gap-fade exits settle (no buys that morning).
+
+    Same target as plan(): sleeve cash minus the buffer, whole shares,
+    never more than the sleeve's cash. Kept as a thin explicit entry point
+    so the re-park path is testable on its own.
+    """
+    return plan(day=day, sleeve_equity=sleeve_equity,
+                buying_power=sleeve_cash, sleeve_cash=sleeve_cash,
+                buys=[], sells=[], bil_shares_held=bil_shares_held,
+                bil_price=bil_price, buffer_pct=buffer_pct)
