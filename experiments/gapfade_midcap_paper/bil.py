@@ -215,8 +215,8 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
     def _ev(side, shares, reason, **extra):
         rec = {"event": BIL_EVENT, "side": side, "shares": int(shares),
                "reason": reason, "day": str(day),
-               "client_order_id": (bil_client_order_id(side, day, reason,
-                                                       shares)
+               "price": float(price) if price is not None else None,
+               "client_order_id": (bil_client_order_id(side, day, reason)
                                    if int(shares) > 0 else None)}
         rec.update(extra)
         return rec
@@ -282,7 +282,7 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
             return {"orders": [_bil_order("sell", qty, "funding", day, price)],
                     "buffer": buffer, "target_shares": 0, "cash": cash,
                     "buy_total": buy_total, "cash_needed": needed,
-                    "events": [_ev("sell", qty, "funding", ref_price=price,
+                    "events": [_ev("sell", qty, "funding",
                                    cash_needed=needed, note=note)]}
         return {"orders": [], "buffer": buffer, "target_shares": 0,
                 "cash": cash, "buy_total": buy_total, "cash_needed": needed,
@@ -318,8 +318,7 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                                note="sleeve cash cannot buy one share")]}
     return {"orders": [_bil_order("buy", qty, reason, day, price)],
             "buffer": buffer, "target_shares": target, "cash": cash,
-            "events": [_ev("buy", qty, reason, ref_price=price,
-                           target_shares=target)]}
+            "events": [_ev("buy", qty, reason, target_shares=target)]}
 
 
 def _bil_order(side, qty, reason, day, ref_price):
@@ -327,13 +326,24 @@ def _bil_order(side, qty, reason, day, ref_price):
     return PlannedOrder(side=side, symbol=BIL_SYMBOL, qty=int(qty),
                         reason=reason,
                         client_order_id=bil_client_order_id(
-                            side, day, reason, qty),
+                            side, day, reason),
                         price_ref=float(ref_price))
 
 
-def bil_client_order_id(side, day, reason, qty) -> str:
+def bil_client_order_id(side, day, reason, qty=None) -> str:
+    """Stable BIL order key: side + day + reason, NEVER the quantity.
+
+    A forced rerun with a changed size or price must reuse the same key so
+    the executor/broker idempotency returns the existing order instead of
+    placing a second one.
+    """
     d = str(day).replace("-", "")
-    return f"{rules.COID_PREFIX}bil-{str(side).lower()}-{d}-{reason}-{int(qty)}"
+    return f"{rules.COID_PREFIX}bil-{str(side).lower()}-{d}-{reason}"
+
+
+def bil_client_order_prefix(day) -> str:
+    """Every BIL client_order_id of one day starts with this."""
+    return f"{rules.COID_PREFIX}bil-"
 
 
 def sleeve_capital(equity: float) -> float:
