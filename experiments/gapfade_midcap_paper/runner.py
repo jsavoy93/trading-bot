@@ -879,7 +879,7 @@ def _register_bil_event(plan: dict, ev: dict) -> None:
 
 
 def _flush_bil_events(state: StateStore, plan: dict, pass_name: str,
-                      ts: str) -> int:
+                      ts: str, data=None) -> int:
     """Write every pending BIL_ORDER event to events.log; returns the count.
 
     Called by the real morning pass AFTER execute_morning so one line per
