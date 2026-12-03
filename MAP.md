@@ -257,7 +257,16 @@ short; link files, not paragraphs.
   after-close reconcile of BIL fills/partials into `kind="bil"` intents
   (`execute_after_close` step 4b, `summary["bil"]`),
   `runner.py` (CLI, dry run default), `state.py`, `broker.py` (part-2
-  boundary, stubs), `report_pnl.py` (real vs both shadows PnL from this
+  boundary, stubs). Order TIF (GAPFADE-DAY-ORDERS): env `GAPFADE_ORDER_TIF`
+  = `day` (DEFAULT, paper: OPG is cancelled ~30 s after the open by the
+  paper engine) or `opg`; invalid/empty fails closed
+  (`alpaca.OrderTifError`) before any submit; read only by
+  `alpaca.resolve_order_tif()`, used by `broker._submit` for entries,
+  exits and BIL parking. A DAY fill after 09:30 ET is a normal fill;
+  expired/unfilled DAY => missed, never chased; fills log
+  `FILL_SLIPPAGE` (`_log_fill_slippage`, fill vs `official_bar` open,
+  null when the bar is not yet available). Tests
+  `tests/test_gapfade_day_orders.py`, `report_pnl.py` (real vs both shadows PnL from this
   trial's state.json; `--cost-bps` per side, default 27), `early_stop.py`
   (flag only: records a trip in state.json, manages no process;
   `--record`), `systemd/` (USER-unit templates, committed disabled:
