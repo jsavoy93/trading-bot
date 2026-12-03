@@ -309,6 +309,10 @@ def plan_morning(state: StateStore, inp: MorningInputs,
     #     sent to the filter -- the rest are dropped by ranking anyway.
     news_skip: dict[str, str] = {}
     news_evidence: dict[str, dict] = {}
+    # GFNEWS-SHADOW: descriptive facts only (gap + filter verdict) for every
+    # gap-down candidate that reached the news-filter stage. No decision
+    # logic reads this dict; the plan exposes it for the log-only shadow.
+    news_candidates: list[dict] = []
     if news_filter is not None and candidates:
         gappers: list[rules.Candidate] = []
         for c in candidates:
@@ -321,6 +325,7 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                 gappers.append(c)
             # non-gappers stay in `candidates` untouched; ranking drops them.
         if gappers:
+            _gap_by_sym = {c.symbol: c.gap for c in gappers}
             failed = False
             try:
                 allowed, skipped_news = _call_news_filter(
@@ -351,6 +356,12 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                           if c not in gappers
                           or c.symbol.upper() in allowed_up]
             skip_reason_by_sym.update(news_skip)
+            for c in gappers:              # GFNEWS-SHADOW facts (log only)
+                news_candidates.append({
+                    "symbol": c.symbol, "gap": _gap_by_sym.get(c.symbol),
+                    "gfnews": skipped_news.get(c.symbol) if not failed
+                    else None,
+                    "gfnews_reason": news_skip.get(c.symbol)})
 
     exiting = {o.symbol for o in sells}
     # a symbol sold today may be re-entered only on a LATER day
@@ -458,6 +469,7 @@ def plan_morning(state: StateStore, inp: MorningInputs,
             "skipped": decision.skipped, "dropped_shadows": dropped,
             "news_filter_on": news_filter is not None,
             "news_evidence": news_evidence,
+            "news_candidates": news_candidates,
             "bil_orders": bil_orders, "bil_events": bil_events}
 
 
@@ -1584,6 +1596,45 @@ def _live_news_filter(state: StateStore, now):
     return _filter
 
 
+def _alpaca_news_shadow(state: StateStore, plan: dict, inp, now) -> None:
+    """GFNEWS-SHADOW: log Alpaca news for today's gap-fade candidates.
+
+    Runs AFTER execute_morning (every OPG order is already submitted) and
+    is strictly log-only: flag default OFF, one warning line at most, and
+    ANY exception is swallowed here so it can never reach the runner,
+    change an exit code, or touch state/orders. Never raises.
+    """
+    try:
+        from experiments.gapfade_midcap_paper import alpaca_news_shadow \
+            as shadow_mod
+        if not shadow_mod.shadow_enabled():
+            return
+        # Only entries ACTUALLY submitted this morning count as bought:
+        # execute_morning records a submitted buy as an intent with
+        # side="buy", kind="real", submitted=True and day==plan day.
+        day = plan.get("day") or inp.day
+        bought = {str(r.get("symbol")).upper()
+                  for r in state.intents()
+                  if isinstance(r, dict)
+                  and r.get("side") == "buy"
+                  and r.get("kind") == "real"
+                  and r.get("submitted") is True
+                  and str(r.get("day")) == str(day)
+                  and r.get("symbol")}
+        shadow_mod.shadow_check(
+            et_day=day,
+            data_dir=state.dir,
+            candidates=plan.get("news_candidates") or [],
+            trading_days=list(getattr(inp, "trading_days", None)
+                              or [plan.get("day") or inp.day]),
+            bought=bought,
+            warn=lambda line: print(f"morning: {line}", file=sys.stderr))
+    except Exception as exc:                  # never affect trading
+        print(f"morning: alpaca news shadow skipped "
+              f"({type(exc).__name__}: {exc}); trading unaffected",
+              file=sys.stderr)
+
+
 def _run_real(args, pass_name, state, now, execute: bool) -> int:
     # MARKET DATA ONLY: a live dry run needs PAPER credentials but not
     # TRADING_BOT_PAPER_ONLY. Orders go through make_broker(), which always
@@ -1657,6 +1708,7 @@ def _run_real(args, pass_name, state, now, execute: bool) -> int:
             return 0
         n = execute_morning(state, plan, broker_mod.make_broker(
             args, client=client), inp._data, inp, now=now)
+        _alpaca_news_shadow(state, plan, inp, now)   # GFNEWS-SHADOW (log only)
         n_bil = _flush_bil_events(state, plan, "morning",
                                   _now(now).isoformat())
         state.record_pass(plan["day"], "morning", _now(now).isoformat())

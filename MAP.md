@@ -213,6 +213,16 @@ short; link files, not paragraphs.
   unreadable); flag `GAPFADE_SKIP_OVERNIGHT_NEWS`
   (default ON, `--no-skip-overnight-news` off); tests
   `tests/test_gapfade_news_filter.py`),
+  `alpaca_news_shadow.py` (GFNEWS-SHADOW: LOG-ONLY research snapshot of
+  Alpaca's news feed for every gap-down candidate GFNEWS-002 saw, allowed
+  AND skipped; flag `GAPFADE_ALPACA_NEWS_SHADOW` default OFF; runs from
+  `runner._alpaca_news_shadow` AFTER `execute_morning` submitted the OPG
+  orders, never raises, never changes an order/decision; one jsonl line
+  per candidate in `<state-dir>/alpaca_news_shadow.jsonl`; ~20 s budget,
+  failure => `alpaca_ok=false`; offline analyzer
+  `analyze_alpaca_news_shadow.py` splits bought trades by n_articles>0
+  vs 0 using report_pnl's net model; tests
+  `tests/test_gapfade_alpaca_news_shadow.py`),
   `bil.py` (GFCASH-BIL: idle-cash parking in BIL, T-bill ETF; flag
   `GAPFADE_PARK_IDLE_IN_BIL` default OFF, `GAPFADE_BIL_CASH_BUFFER_PCT`
   default 3; park target = held BIL + floor((sleeve idle cash - buffer) /
