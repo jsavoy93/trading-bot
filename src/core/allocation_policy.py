@@ -58,12 +58,14 @@ DEFAULT_SWING_ORDER_LABEL_PREFIXES: Tuple[str, ...] = (
     "gf_mid-",    # GAPFADE midcap paper runner (/root/strat-gapfade)
 )
 
-#: GFCASH-BIL: the GAPFADE midcap sleeve parks idle cash in BIL. Those BIL
-#: shares are the SLEEVE's cash management instrument (a T-bill ETF), not the
-#: main bot's long-term book: once filled they look like an unattributed
-#: position to the main bot. Order-label evidence that the sleeve owns BIL
-#: (its BIL MOO orders carry this prefix, e.g. gf_mid-bil-buy-...):
-SLEEVE_SAFE_SYMBOLS: Tuple[str, ...] = ("BIL",)
+#: GFCASH-BIL / GAPFADE-SPARK: the GAPFADE midcap sleeve parks idle cash in a
+#: cash-management ETF -- BIL by default, optionally SPY (GAPFADE_PARK_SYMBOL).
+#: Those shares are the SLEEVE's instrument, not the main bot's long-term book:
+#: once filled they look like an unattributed position to the main bot.
+#: Order-label evidence is NOT evidence (a filled MOO leaves no order behind);
+#: the only proof is the runner's read-only state file. Only these symbols may
+#: ever be shielded, and only up to min(file qty, broker qty).
+SLEEVE_SAFE_SYMBOLS: Tuple[str, ...] = ("BIL", "SPY")
 
 #: Prefixes that were once shipped as the default and are now superseded by
 #: DEFAULT_SWING_ORDER_LABEL_PREFIXES. A persisted setting that exactly equals
@@ -404,7 +406,8 @@ def bil_qty_from_payload(raw) -> Dict[str, int]:
     """
     if not isinstance(raw, dict):
         return {}
-    sym = str(raw.get("bil_symbol") or "BIL").upper()
+    sym = str(raw.get("parking_symbol") or raw.get("bil_symbol")
+              or "BIL").upper()
     try:
         n = int(float(raw.get("bil_qty") or 0))
     except (TypeError, ValueError):
@@ -460,7 +463,8 @@ def read_sleeve_cash_state(now=None) -> Dict[str, int]:
     if not isinstance(raw, dict) or not sleeve_cash_state_is_fresh(
             raw, now=now):
         return {}
-    sym = str(raw.get("bil_symbol") or "BIL").upper()
+    sym = str(raw.get("parking_symbol") or raw.get("bil_symbol")
+              or "BIL").upper()
     try:
         n = int(float(raw.get("bil_qty") or 0))
     except (TypeError, ValueError):

@@ -240,6 +240,20 @@ short; link files, not paragraphs.
   readers ignore it after 5 calendar days.
   tests `tests/test_gapfade_bil.py` + `tests/test_gapfade_bil_fixes.py` +
   `tests/test_gfcash_bil_sleeve_classification.py`),
+  GAPFADE-PARK-SPY (extends GFCASH-BIL): `GAPFADE_PARK_SYMBOL` default
+  `BIL` -> `SPY` parks idle cash in SPY (`parking_symbol`,
+  `prior_parking_symbol`: with SPY current, the prior instrument is BIL;
+  `prior_parking_qty(..., symbol=SPY, prior_symbol omitted)` returns
+  `(BIL, min(ledger, broker))` so a switch flattens only sleeve-owned BIL);
+  `GAPFADE_SIZE_FRACTION` default 0.03, `GAPFADE_SLEEVE_CAP_FRACTION`
+  default 0.30, `GAPFADE_SHRINK_TO_FIT` default OFF (shrunk names labelled);
+  the parking instrument is excluded from the 3-name cap, exits, stops and
+  P&L; usable capital/`buying_power` is cash-based and excludes remaining
+  non-sleeve positions (C4 MDT, RSI2, CMA, BBB); unreadable sleeve position
+  details fail closed (equity/buying_power = 0). Env unset => BIL, 3%, 30%,
+  shrink OFF, byte-for-byte legacy behaviour. Drop-in systemd snippet for
+  Josh's approval only, committed nowhere active. Tests
+  `tests/test_gapfade_spy_park_resume.py` (plus the GFCASH-BIL tests above),
   after-close reconcile of BIL fills/partials into `kind="bil"` intents
   (`execute_after_close` step 4b, `summary["bil"]`),
   `runner.py` (CLI, dry run default), `state.py`, `broker.py` (part-2

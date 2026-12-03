@@ -56,6 +56,11 @@ PARK_IDLE_ENV = "GAPFADE_PARK_IDLE_IN_BIL"
 CASH_BUFFER_PCT_ENV = "GAPFADE_BIL_CASH_BUFFER_PCT"
 DEFAULT_CASH_BUFFER_PCT = 3.0
 BIL_SYMBOL = "BIL"
+#: GAPFADE-SPARK: the parking ETF is configurable (BIL default; SPY to park
+#: idle sleeve cash in SPY). The on/off gate stays GAPFADE_PARK_IDLE_IN_BIL
+#: so today's bil.conf drop-ins keep working unchanged.
+PARK_SYMBOL_ENV = "GAPFADE_PARK_SYMBOL"
+PARKING_SYMBOLS: tuple[str, ...] = ("BIL", "SPY")
 BIL_EVENT = "BIL_ORDER"
 BIL_KIND = "bil"
 # Read-only hand-off file for the MAIN bot (see write_sleeve_state): the
@@ -125,8 +130,27 @@ def sleeve_state_is_fresh(raw, now=None) -> bool:
     return 0 <= age <= SLEEVE_STATE_MAX_AGE_DAYS
 
 
+def parking_symbol(override=None) -> str:
+    """The parking ETF: GAPFADE_PARK_SYMBOL (default BIL; BIL or SPY).
+
+    An unrecognised value falls back to BIL (fail safe: never park in an
+    arbitrary equity the main bot cannot classify as sleeve cash).
+    """
+    if override is not None:
+        raw = str(override)
+    else:
+        raw = os.environ.get(PARK_SYMBOL_ENV) or ""
+    sym = str(raw).strip().upper()
+    return sym if sym in PARKING_SYMBOLS else BIL_SYMBOL
+
+
+def is_parking_symbol(symbol, override=None) -> bool:
+    """True when ``symbol`` is the configured parking ETF."""
+    return str(symbol or "").strip().upper() == parking_symbol(override)
+
+
 def write_sleeve_state(qty: int, *, path=None, state_dir=None,
-                       day=None, now=None) -> bool:
+                       day=None, now=None, symbol=None) -> bool:
     """Persist the sleeve's BIL holding for the main bot (read-only file).
 
     Atomic replace (tmp + os.replace); ``qty`` is clamped to >= 0. The
@@ -141,9 +165,15 @@ def write_sleeve_state(qty: int, *, path=None, state_dir=None,
     except (TypeError, ValueError):
         n = 0
     moment = _now_ny(now)
+    sym = parking_symbol(symbol)
     payload = {
-        "bil_symbol": BIL_SYMBOL,
+        # legacy BIL-named fields are kept byte-compatible; the extra
+        # parking_symbol + symbol fields let a SPY-aware reader know which
+        # instrument the qty refers to (current BIL readers ignore them).
+        "bil_symbol": sym,
         "bil_qty": n,
+        "parking_symbol": sym,
+        "symbol": sym,
         "day": str(day if day is not None else moment.date().isoformat()),
         "updated_at": moment.astimezone(timezone.utc).isoformat(),
     }
@@ -183,8 +213,9 @@ def read_sleeve_state_qty(path=None, state_dir=None, now=None) -> int:
         return 0
     if not isinstance(raw, dict) or not sleeve_state_is_fresh(raw, now=now):
         return 0
-    sym = str(raw.get("bil_symbol") or BIL_SYMBOL).upper()
-    if sym != BIL_SYMBOL:
+    sym = str(raw.get("parking_symbol") or raw.get("bil_symbol")
+              or BIL_SYMBOL).upper()
+    if sym not in PARKING_SYMBOLS:
         return 0
     try:
         n = int(float(raw.get("bil_qty") or 0))
@@ -266,23 +297,39 @@ def _as_list(value) -> list:
         return []
 
 
-def bil_qty(intents, *, broker_held=None, prefix: str | None = None) -> int:
-    """BIL shares the sleeve actually holds.
+def bil_qty(intents, *, broker_held=None, prefix: str | None = None,
+            symbol: str | None = None) -> int:
+    """Parking-ETF shares the sleeve actually holds FOR ONE SYMBOL.
 
-    The sleeve's OWN holding is min(broker BIL position, sleeve ledger
-    qty): a funding sale must never sell BIL the sleeve does not own (the
-    main bot can hold BIL in the same account). Without a broker value the
-    ledger is used alone; without any ledger evidence (no submitted
-    ``<prefix>bil-`` intents) the sleeve owns nothing here, so BIL is never
-    attributed to a sleeve that never traded it. Rejected / never-submitted
-    records are ignored (a rejected order never bought a share).
+    The sleeve's OWN holding is min(broker position of that symbol, sleeve
+    ledger qty of that symbol): a funding sale must never sell shares the
+    sleeve does not own (the main bot can hold BIL or SPY in the same
+    account). Without a broker value the ledger is used alone; without any
+    ledger evidence (no submitted ``<prefix>bil-`` intents for that symbol)
+    the sleeve owns nothing here, so the symbol is never attributed to a
+    sleeve that never traded it. Rejected / never-submitted records are
+    ignored (a rejected order never bought a share).
+
+    Symbol-aware (GAPFADE SPY parking): only intents for ``symbol``
+    (default the current parking symbol) count, so a BIL ledger can never
+    be read as SPY shares or the reverse. A switch BIL -> SPY leaves the
+    BIL ledger alone (it stays sleeve-owned BIL and is sold first by the
+    funding sale), and the SPY ledger starts clean at 0.
     """
+    want = parking_symbol(symbol)
     qty = 0
     for rec in _as_list(intents):
         if not isinstance(rec, dict) or rec.get("kind") != BIL_KIND:
             continue
         if not rec.get("submitted"):
             continue                      # rejected / never sent
+        rec_sym = str(rec.get("symbol") or "").strip().upper()
+        # A record without a symbol predates symbol-aware ledgers: it is
+        # historical BIL, never whatever the current parking symbol is.
+        if not rec_sym:
+            rec_sym = "BIL"
+        if rec_sym != want:
+            continue                      # a different parking instrument
         side = str(rec.get("side", "")).lower()
         filled = rec.get("fill_qty")
         qty_raw = filled if filled not in (None, "") else rec.get("qty")
@@ -304,6 +351,47 @@ def bil_qty(intents, *, broker_held=None, prefix: str | None = None) -> int:
     return qty
 
 
+def bil_qty_for(intents, sym, *, broker_held=None) -> int:
+    """``bil_qty`` for an explicit instrument (used when switching away)."""
+    return bil_qty(intents, broker_held=broker_held, symbol=sym)
+
+
+def prior_parking_symbol(current=None) -> str | None:
+    """The parking instrument a switch leaves behind, else None.
+
+    SPY parking ships after BIL: with ``GAPFADE_PARK_SYMBOL=SPY`` the sleeve
+    may still hold BIL bought while the default was BIL, so BIL is the prior
+    instrument to flatten. With the default (BIL) there is no prior.
+    """
+    cur = parking_symbol(current)
+    return BIL_SYMBOL if cur != BIL_SYMBOL else None
+
+
+def prior_parking_qty(intents, *, broker_held=None, symbol=None,
+                      prior_symbol=None) -> tuple[str | None, int]:
+    """Sleeve-owned qty of a PREVIOUS parking instrument (switch BIL -> SPY).
+
+    Returns ``(prior_symbol, qty)`` when the sleeve still holds a
+    DIFFERENT parking instrument than the current one (or has unfilled
+    orders in it), else ``(None, 0)``. ``qty`` is always capped at the
+    broker's position in that symbol by the caller's ``broker_held``.
+    """
+    cur = parking_symbol(symbol)
+    prior = str(prior_symbol or "").strip().upper() or prior_parking_symbol(symbol)
+    if prior is None or prior == cur:
+        return None, 0
+    qty = bil_qty(intents, broker_held=broker_held, symbol=prior)
+    if qty <= 0:
+        pending = any(
+            isinstance(r, dict) and r.get("kind") == BIL_KIND
+            and r.get("submitted") and not r.get("fill_price")
+            and str(r.get("symbol") or "").strip().upper() == prior
+            for r in _as_list(intents))
+        if not pending:
+            return None, 0
+    return prior, qty
+
+
 def _positions(buy_intents, day: str) -> set[str]:
     """Symbols a gap-fade BUY already owns that day (held + already bought):
     one planned name per symbol, never a second buy for the same name."""
@@ -320,8 +408,9 @@ def _positions(buy_intents, day: str) -> set[str]:
 def sleeve_floor_breach(sleeve_open_notional: float | None,
                         sleeve_equity: float, bil_value: float = 0.0
                         ) -> bool:
-    """True when funding gap-fade buys from BIL cash would breach the
-    30% sleeve cap. FAIL-CLOSED: an unreadable exposure is a breach."""
+    """True when funding gap-fade buys from parked cash would breach the
+    sleeve cap (GAPFADE_SLEEVE_CAP_FRACTION, default 30%). FAIL-CLOSED: an
+    unreadable exposure is a breach."""
     try:
         if sleeve_open_notional is None:
             return True
@@ -335,7 +424,9 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
          sleeve_cash: float | None, buys, sells, buy_intents=None,
          bil_shares_held: int = 0, bil_price: float | None,
          sleeve_open_notional: float | None = None,
-         buffer_pct: float | None = None) -> dict:
+         buffer_pct: float | None = None, symbol: str | None = None,
+         prior_symbol: str | None = None, prior_held: int = 0,
+         unfilled_sells: int = 0, prior_price: float | None = None) -> dict:
     """Decide the BIL orders for one morning (pure).
 
     Returns ``{"orders": [PlannedOrder], "events": [event dict],
@@ -346,6 +437,7 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
     from experiments.gapfade_midcap_paper.runner import PlannedOrder
 
     pct = cash_buffer_pct() if buffer_pct is None else float(buffer_pct)
+    sym = parking_symbol(symbol)
     equity = max(0.0, float(sleeve_equity or 0.0))
     from_cap = sleeve_cash is None
     cash = (float(sleeve_cash) if not from_cap
@@ -353,13 +445,27 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
     # negative = idle cash OWED (never clamped before the funding test)
     buffer = cash_buffer(max(0.0, cash), pct)
     held = max(0, int(bil_shares_held or 0))
+    # Switching the parking instrument (BIL -> SPY): the PREVIOUS ETF is
+    # sleeve-owned cash still parked, so it counts with ``held`` for the
+    # funding test, and when this pass sells nothing the old shares are
+    # flattened (sleeve-owned only) so the re-park can start in the new one.
+    prior = str(prior_symbol or "").strip().upper() or None
+    if prior == sym:
+        prior = None
+    prior_held = max(0, int(prior_held or 0)) if prior else 0
+    unfilled_sells = max(0, int(unfilled_sells or 0))
+    parked = held + prior_held
 
     def _ev(side, shares, reason, **extra):
-        rec = {"event": BIL_EVENT, "side": side, "shares": int(shares),
+        ev_sym = extra.pop("_symbol", None) or sym
+        rec = {"event": BIL_EVENT, "symbol": ev_sym, "side": side,
+               "shares": int(shares),
                "reason": reason, "day": str(day),
                "price": float(price) if price is not None else None,
-               "client_order_id": (bil_client_order_id(side, day, reason)
-                                   if int(shares) > 0 else None)}
+               "client_order_id": (bil_client_order_id(
+                   side, day, reason, symbol=ev_sym)
+                   if int(shares) > 0 else None),
+               "parking_symbol": ev_sym}
         rec.update(extra)
         return rec
 
@@ -398,7 +504,7 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
         # construction), so there is nothing to breach.
         if needed > 0 and from_cap and sleeve_floor_breach(
                 sleeve_open_notional, equity,
-                held * (price or 0.0) if quotes_ok else 0.0):
+                parked * (price or 0.0) if quotes_ok else 0.0):
             return {"orders": [], "buffer": buffer, "target_shares": 0,
                     "cash": cash, "buy_total": buy_total,
                     "cash_needed": needed,
@@ -421,7 +527,7 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
         else:
             note = None
         if qty > 0:
-            return {"orders": [_bil_order("sell", qty, "funding", day, price)],
+            return {"orders": [_bil_order("sell", qty, "funding", day, price, sym)],
                     "buffer": buffer, "target_shares": 0, "cash": cash,
                     "buy_total": buy_total, "cash_needed": needed,
                     "events": [_ev("sell", qty, "funding",
@@ -430,6 +536,45 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                 "cash": cash, "buy_total": buy_total, "cash_needed": needed,
                 "events": [_ev("sell", 0, "funding", note=note or
                                "no BIL sale needed")]}
+
+    # --- switch: flatten the old instrument ------------------------------
+    if prior and (prior_held > 0 or unfilled_sells > 0):
+        if unfilled_sells > 0:
+            # one order per symbol per day: the pending sale keeps its
+            # client order id; the rest of the old shares go tomorrow.
+            return {"orders": [], "buffer": buffer, "target_shares": held,
+                    "cash": cash, "prior_symbol": prior,
+                    "prior_held": prior_held,
+                    "events": [_ev("sell", 0, "switch_funding",
+                                   _symbol=prior,
+                                   note="previous parking instrument has "
+                                        "an unfilled sale; re-park after "
+                                        "it settles")]}
+        sold = min(prior_held, parked)
+        # the flatten sells the OLD instrument at ITS OWN quote (never the
+        # new parking symbol's price); no prior quote = re-park later.
+        try:
+            pp = float(prior_price)
+            prior_ok = math.isfinite(pp) and pp > 0
+        except (TypeError, ValueError):
+            prior_ok = False
+        if not prior_ok:
+            return {"orders": [], "buffer": buffer,
+                    "target_shares": held, "cash": cash,
+                    "prior_symbol": prior, "prior_held": prior_held,
+                    "events": [_ev("sell", 0, "switch_funding",
+                                   _symbol=prior,
+                                   note="no quote for the previous parking "
+                                        "instrument; flatten skipped")]}
+        return {"orders": [_bil_order("sell", sold, "switch_funding",
+                                      day, pp, prior)],
+                "buffer": buffer, "target_shares": held, "cash": cash,
+                "prior_symbol": prior, "prior_held": prior_held,
+                "events": [_ev("sell", sold, "switch_funding",
+                               _symbol=prior, switch_to=sym,
+                               note="sleeve-owned shares of the previous "
+                                    "parking instrument only; re-park in "
+                                    f"{sym} after the sale settles")]}
 
     # --- park / re-park ----------------------------------------------------
     if not quotes_ok:
@@ -456,7 +601,7 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
         qty = max(0, min(want, held))
         if qty > 0:
             return {"orders": [_bil_order("sell", qty, "funding", day,
-                                          price)],
+                                          price, sym)],
                     "buffer": buffer, "target_shares": 0, "cash": cash,
                     "buy_total": 0.0, "cash_needed": -cash,
                     "events": [_ev("sell", qty, "funding",
@@ -486,29 +631,42 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                 "cash": cash,
                 "events": [_ev("buy", 0, reason,
                                note="sleeve cash cannot buy one share")]}
-    return {"orders": [_bil_order("buy", qty, reason, day, price)],
+    return {"orders": [_bil_order("buy", qty, reason, day, price, sym)],
             "buffer": buffer, "target_shares": target, "cash": cash,
             "events": [_ev("buy", qty, reason, target_shares=target)]}
 
 
-def _bil_order(side, qty, reason, day, ref_price):
+def _bil_order(side, qty, reason, day, ref_price, symbol=None):
     from experiments.gapfade_midcap_paper.runner import PlannedOrder
-    return PlannedOrder(side=side, symbol=BIL_SYMBOL, qty=int(qty),
+    # an explicit symbol is used AS GIVEN (the flatten sells the PREVIOUS
+    # instrument); only the default (current parking) goes through
+    # parking_symbol().
+    want = (str(symbol).strip().upper() if symbol else parking_symbol())
+    return PlannedOrder(side=side, symbol=want, qty=int(qty),
                         reason=reason,
                         client_order_id=bil_client_order_id(
-                            side, day, reason),
+                            side, day, reason, symbol=want),
                         price_ref=float(ref_price))
 
 
-def bil_client_order_id(side, day, reason, qty=None) -> str:
+def bil_client_order_id(side, day, reason, qty=None,
+                        symbol=None) -> str:
     """Stable BIL order key: side + day + reason, NEVER the quantity.
 
     A forced rerun with a changed size or price must reuse the same key so
     the executor/broker idempotency returns the existing order instead of
-    placing a second one.
+    placing a second one. When ``symbol`` is an instrument OTHER than the
+    current parking symbol (the BIL -> SPY flatten), the symbol is part of
+    the key: "sell/switch_funding" for the old and the new instrument must
+    never share one key.
     """
     d = str(day).replace("-", "")
-    return f"{rules.COID_PREFIX}bil-{str(side).lower()}-{d}-{reason}"
+    key = f"{rules.COID_PREFIX}bil-{str(side).lower()}-{d}-{reason}"
+    cur = parking_symbol()
+    sym = str(symbol).strip().upper() if symbol else cur
+    if sym != cur:
+        key = f"{key}-{sym.lower()}"
+    return key
 
 
 def bil_client_order_prefix(day) -> str:
@@ -518,7 +676,10 @@ def bil_client_order_prefix(day) -> str:
 
 def sleeve_capital(equity: float) -> float:
     """GAPFADE's share of the PAPER account (the sleeve's own capital)."""
-    frac = float(rules.TOTAL_EXPOSURE_CAP_FRACTION)
+    try:
+        frac = float(rules.sleeve_cap_fraction())
+    except Exception:
+        frac = float(rules.TOTAL_EXPOSURE_CAP_FRACTION)
     try:
         return max(0.0, float(equity or 0.0) * frac)
     except (TypeError, ValueError):

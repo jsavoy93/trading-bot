@@ -280,6 +280,63 @@ GAPFADE_PARK_IDLE_IN_BIL=1 GAPFADE_BIL_CASH_BUFFER_PCT=5 \
   python experiments/gapfade_midcap_paper/runner.py --dry-run
 ```
 
+## SPY cash parking (GAPFADE-PARK-SPY, paper only)
+
+Extends GFCASH-BIL: park the sleeve's idle cash in **SPY** instead of BIL.
+Default (**unset env = BIL parking, unchanged**: same symbol, same 3% buffer
+target, same 30% sleeve cap, shrink OFF).
+
+- `GAPFADE_PARK_SYMBOL` — parking instrument, default `BIL`. `SPY` switches
+  the park/re-park target to SPY (whole shares, MOO at the open).
+- `GAPFADE_SIZE_FRACTION` — per-entry size fraction, default `0.03`.
+- `GAPFADE_SLEEVE_CAP_FRACTION` — hard sleeve cap fraction, default `0.30`.
+- `GAPFADE_SHRINK_TO_FIT` — default OFF. When ON, a candidate whose full
+  size would exceed the hard sleeve cap is shrunk to the remaining room
+  instead of dropped (labels name only the shrunk names).
+- `GAPFADE_PARK_IDLE_IN_BIL` — master parking flag, still **default OFF**.
+
+Semantics with SPY parking:
+
+- The parking instrument is **not a gap-fade position**: it never counts
+  against the 3-name cap, never generates exits/stops and never enters P&L,
+  exactly like BIL.
+- **Sleeve-owned qty only.** The runner sells at most
+  `min(sleeve ledger qty, broker qty)` of the parking symbol. Parking
+  shares the main bot also holds are never sold.
+- **Switch flattening.** After switching to SPY, leftover BIL bought under
+  the old default is the *prior* parking instrument: `prior_parking_symbol`
+  = `BIL` while the current one is SPY, and `prior_parking_qty` (with
+  `prior_symbol` omitted) returns `(BIL, min(ledger, broker))` so the
+  sleeve flattens only its own BIL.
+- **Usable capital** for morning buys excludes remaining non-sleeve
+  positions (C4 MDT, RSI2, CMA, BBB): `buying_power`/usable equity is cash
+  based, so those names are not counted as spendable.
+- A missing ledger symbol on a `kind="bil"` record is read as `BIL` (the
+  pre-SPY default).
+- **Hand-off:** unreadable sleeve position details fail closed
+  (`equity`/`buying_power` = 0 for that pass), never "all cash free".
+
+Drop-in (NOT installed by this PR — for Josh to approve later), keeping the
+existing `bil.conf` with `GAPFADE_PARK_IDLE_IN_BIL=1`:
+
+```ini
+# /root/.config/systemd/user/gapfade-midcap-morning.service.d/spy-park.conf
+# and the matching after-close unit. Apply only after Josh approves.
+# Keep the existing bil.conf (GAPFADE_PARK_IDLE_IN_BIL=1) in place.
+[Service]
+Environment=GAPFADE_PARK_SYMBOL=SPY
+Environment=GAPFADE_SIZE_FRACTION=0.15
+Environment=GAPFADE_SLEEVE_CAP_FRACTION=0.97
+Environment=GAPFADE_SHRINK_TO_FIT=1
+```
+
+Tests: `tests/test_gapfade_spy_park_resume.py` (prior_parking_qty
+sleeve-owned cap, flatten no-sell when sleeve owns none, missing
+symbol=BIL, usable equity excludes non-sleeve MV, parking excluded from
+exits, env-unset defaults) and
+`tests/test_gfcash_bil_sleeve_classification.py` (SPY only attributed with
+the sleeve state-file proof).
+
 ## Dry run and refresh
 
 `--dry-run` is the default and places **zero** orders (state is still read,

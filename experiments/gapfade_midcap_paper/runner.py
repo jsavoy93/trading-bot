@@ -96,6 +96,12 @@ class MorningInputs:
     bil_shares_held: int = 0
     bil_price: float | None = None
     bil_reason: str | None = None      # 'repark' after settled exits
+    # GAPFADE-SPARK instrument switch: sleeve-owned shares of a PREVIOUS
+    # parking ETF (BIL -> SPY) that must be sold before re-parking.
+    prior_parking_symbol: str | None = None
+    prior_parking_held: int = 0
+    prior_parking_unfilled_sells: int = 0
+    prior_parking_price: float | None = None
 
 
 @dataclass
@@ -128,6 +134,10 @@ class RealMorningInputs:
     bil_shares_held: int = 0
     bil_price: float | None = None
     bil_reason: str | None = None
+    prior_parking_symbol: str | None = None
+    prior_parking_held: int = 0
+    prior_parking_unfilled_sells: int = 0
+    prior_parking_price: float | None = None
     _data: object = field(default=None, repr=False)
 
     def as_signal_inputs(self) -> MorningInputs:
@@ -145,7 +155,12 @@ class RealMorningInputs:
             buying_power=self.buying_power,
             sleeve_cash=self.sleeve_cash,
             bil_shares_held=self.bil_shares_held,
-            bil_price=self.bil_price, bil_reason=self.bil_reason)
+            bil_price=self.bil_price, bil_reason=self.bil_reason,
+            prior_parking_symbol=self.prior_parking_symbol,
+            prior_parking_held=self.prior_parking_held,
+            prior_parking_unfilled_sells=self.prior_parking_unfilled_sells,
+            prior_parking_price=self.prior_parking_price
+        )
 
 
 @dataclass
@@ -224,7 +239,7 @@ def open_notional(state: StateStore,
 
 def plan_morning(state: StateStore, inp: MorningInputs,
                  now=None, rng: random.Random | None = None,
-                 size_fraction: float = rules.DEFAULT_SIZE_FRACTION,
+                 size_fraction: float | None = None,
                  news_filter=None, news_now=None,
                  ) -> dict:
     """Return {'sells': [...], 'buys': [...], 'shadows': [...],
@@ -262,6 +277,15 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                   "this pass (fail-closed total cap)", file=sys.stderr)
             pos_map = None
             break
+
+    if pos_map is not None:
+        # GAPFADE SPY parking: the parking ETF is the sleeve's idle cash,
+        # never a gap-fade position -> it is excluded from exits, stops and
+        # P&L (it is never added to the universe either).
+        from experiments.gapfade_midcap_paper import bil as _bil_park
+        _park = _bil_park.parking_symbol().upper()
+        pos_map = {s: p for s, p in pos_map.items()
+                   if str(p.symbol).upper() != _park}
 
     sells: list[PlannedOrder] = []
     skip_reason_by_sym: dict[str, str] = {}
@@ -363,6 +387,13 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                     else None,
                     "gfnews_reason": news_skip.get(c.symbol)})
 
+    # GAPFADE-SPARK: the parking ETF is cash management, never a gap-fade
+    # candidate -- even if it gaps. It is not added to the universe to park.
+    if park_idle_in_bil_enabled():
+        from experiments.gapfade_midcap_paper import bil as _bil_px
+        _park_sym = _bil_px.parking_symbol()
+        candidates = [c for c in candidates
+                      if c.symbol.upper() != _park_sym]
     exiting = {o.symbol for o in sells}
     # a symbol sold today may be re-entered only on a LATER day
     held = (set(pos_map) | {p.symbol for p in pos_map.values()}
@@ -370,11 +401,15 @@ def plan_morning(state: StateStore, inp: MorningInputs,
     deciding = [c for c in candidates if c.symbol.upper() not in exiting]
     skipped = {k: v for k, v in skip_reason_by_sym.items()
                if k not in {o.symbol for o in sells}}
+    size_frac = rules.size_fraction(size_fraction)
+    cap_frac = rules.sleeve_cap_fraction()
     decision = rules.rank_candidates(
         deciding, held=held, skipped=skipped,
         entry_day=day, entries_today=state.entries_on(day.isoformat()),
         open_positions=len(state.positions()), equity=inp.equity,
-        buying_power=inp.buying_power, size_fraction=size_fraction,
+        buying_power=inp.buying_power, size_fraction=size_frac,
+        total_cap_fraction=cap_frac,
+        shrink_to_fit=rules.shrink_to_fit_enabled(),
         total_open_notional=open_notional(state, pos_map))
 
     buys = [PlannedOrder("buy", p.symbol, p.qty, "signal", p.client_order_id,
@@ -453,6 +488,12 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                 buys=buys, sells=sells,
                 bil_shares_held=int(inp.bil_shares_held or 0),
                 bil_price=inp.bil_price,
+                symbol=bil_mod.parking_symbol(),
+                prior_symbol=getattr(inp, "prior_parking_symbol", None),
+                prior_price=getattr(inp, "prior_parking_price", None),
+                prior_held=int(getattr(inp, "prior_parking_held", 0) or 0),
+                unfilled_sells=int(getattr(
+                    inp, "prior_parking_unfilled_sells", 0) or 0),
                 sleeve_open_notional=open_notional(state, pos_map))
             bil_orders = list(bp.get("orders") or [])
             bil_events = list(bp.get("events") or [])
@@ -524,12 +565,15 @@ def _deferred_reason(state: StateStore, symbol: str) -> str:
 def plan_after_close(state: StateStore, inp: AfterCloseInputs) -> dict:
     """Record official bars: flag stop/time-cap exits for the next open."""
     day = rules.parse_date(inp.day)
+    from experiments.gapfade_midcap_paper import bil as _bil_park
+    _park = _bil_park.parking_symbol().upper()
     pos_list = [rules.Position(
         symbol=rec["symbol"], entry_day=rules.parse_date(rec["entry_day"]),
         entry_price=float(rec["entry_price"]), qty=int(rec["qty"]),
         stop_price=float(rec["stop_price"]),
         client_order_id=rec["client_order_id"])
-        for rec in state.positions().values()]
+        for rec in state.positions().values()
+        if str(rec.get("symbol") or "").upper() != _park]   # parking ETF not a position
     # calendar guard: pre-compute only the deferred (stop / time-cap)
     # symbols, and never let a decide_exit call below re-evaluate the
     # profit branch on a day whose open is already above entry.
@@ -949,10 +993,15 @@ def _reconcile_bil_fills(state: StateStore, broker) -> dict:
             from experiments.gapfade_midcap_paper import bil as bil_mod
             qty = bil_mod.bil_qty(state.intents())
             out["sleeve_state_qty"] = qty
+            try:
+                _sym = bil_mod.parking_symbol()
+            except Exception:
+                _sym = None
+            out["sleeve_state_symbol"] = _sym
             out["sleeve_state_written"] = bil_mod.write_sleeve_state(
-                qty, day=_now().date().isoformat())
+                qty, day=_now().date().isoformat(), symbol=_sym)
         except Exception as exc:
-            print(f"after_close: sleeve BIL state write failed ({exc})",
+            print(f"after_close: sleeve parking state write failed ({exc})",
                   file=sys.stderr)
     return out
 
@@ -1233,8 +1282,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--inputs", default=None,
                    help="JSON file with the morning/after-close inputs "
                         "(offline/dry-run use; live data comes from Alpaca)")
-    p.add_argument("--size-fraction", type=float,
-                   default=rules.DEFAULT_SIZE_FRACTION)
+    p.add_argument("--size-fraction", type=float, default=None,
+                   help="per-entry fraction of paper equity; default: "
+                        "GAPFADE_SIZE_FRACTION or 3% (explicit CLI wins)")
     p.add_argument("--skip-overnight-news", dest="skip_overnight_news",
                    default=None, action=argparse.BooleanOptionalAction,
                    help="GFNEWS-002 no-overnight-news entry filter "
@@ -1260,7 +1310,7 @@ def _print_plan(plan: dict) -> None:
           + (f" bil={len(plan.get('bil_orders') or [])}"
              if plan.get("bil_orders") else ""))
     for o in plan.get("bil_orders") or []:
-        print(f"  BIL(OPG)  {o.side} {o.symbol} qty={o.qty} "
+        print(f"  {o.symbol}(OPG)  {o.side} {o.symbol} qty={o.qty} "
               f"reason={o.reason} ref={o.price_ref} "
               f"coid={o.client_order_id}")
     for o in plan["sells"]:
@@ -1396,6 +1446,78 @@ def _session_close_hour(session: dict) -> tuple[int, int]:
             f"calendar close time unreadable: {close!r}") from exc
 
 
+def _prev_quote_ok(px) -> bool:
+    """True for a usable positive finite quote."""
+    try:
+        v = float(px)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
+
+
+def _parking_broker_qty(client, symbol) -> int | None:
+    """Broker shares of one parking instrument, or None when unreadable.
+
+    None means "unknown" -> the ledger alone decides (never an assumption
+    of 0, which would hide sleeve-owned shares from the flatten).
+    """
+    try:
+        pos = client.position(symbol)
+    except Exception as exc:
+        print(f"morning: {symbol} position lookup failed ({exc}); "
+              "using the ledger", file=sys.stderr)
+        return None
+    if not isinstance(pos, dict) or pos.get("qty") in (None, ""):
+        return 0
+    try:
+        return max(0, int(float(pos["qty"])))
+    except (TypeError, ValueError):
+        return None
+
+
+def _usable_capital_fields(state, returns, account, bil_fields) -> dict:
+    """Usable capital for SIZE and the 30% sleeve cap (GAPFADE SPY parking).
+
+    usable equity = account cash + GAPFADE open positions (entry notional)
+                    + the sleeve-owned PARKING market value
+    buying_power  = account CASH (Alpaca buying_power can exceed cash on
+                    margin; margin is never used by this sleeve).
+
+    The REST of the paper account is excluded: the main bot's own positions
+    (C4 MDT, RSI(2), CMA, BBB...) are never counted as sleeve capital and
+    are never sold to raise cash. Fail-closed: an unreadable exposure
+    returns {"equity": 0.0, "buying_power": 0.0} so no entry is placed.
+    Flag OFF => this helper is never called (today's behaviour).
+    """
+    rets = returns or {}
+    try:
+        cash = max(0.0, float(rets.get("cash") or 0.0))
+        eq = max(0.0, float(rets.get("equity") or 0.0))
+    except (TypeError, ValueError):
+        cash, eq = 0.0, 0.0
+    exposure = open_notional(state)
+    if exposure is None:
+        return {"equity": 0.0, "buying_power": 0.0,
+                "usable_cash": cash, "usable_exposure": None,
+                "usable_parked_mv": 0.0}
+    parked_mv = 0.0
+    try:
+        held = int(bil_fields.get("bil_shares_held") or 0)
+        px = bil_fields.get("bil_price")
+        if held > 0 and px is not None:
+            parked_mv += held * float(px)
+        pheld = int(bil_fields.get("prior_parking_held") or 0)
+        ppx = bil_fields.get("prior_parking_price")
+        if pheld > 0 and ppx is not None:
+            parked_mv += pheld * float(ppx)
+    except (TypeError, ValueError):
+        parked_mv = 0.0
+    usable = max(0.0, cash) + exposure + max(0.0, parked_mv)
+    return {"equity": usable, "buying_power": cash,
+            "usable_cash": cash, "usable_exposure": exposure,
+            "usable_parked_mv": parked_mv}
+
+
 def _build_real_morning(args, state, client, now,
                         session: dict | None = None) -> RealMorningInputs:
     from experiments.gapfade_midcap_paper import earnings as earnings_mod
@@ -1433,30 +1555,67 @@ def _build_real_morning(args, state, client, now,
         returns = {"equity": 0.0, "buying_power": 0.0, "cash": 0.0}
         account = None
     clean = set(data.eligible_clean(day, calendar))
-    bil_fields = {}
+    bil_fields: dict = {}
+    accounts_fields: dict = {"sleeve_unused": 1}
     if park_idle_in_bil_enabled():
         from experiments.gapfade_midcap_paper import bil as bil_mod
-        # BIL quote: a snapshot for the cash instrument ONLY -- it is never
+        # Park quote: a snapshot for the cash instrument ONLY -- it is never
         # added to the universe, bars or candidates.
-        bil_price = data.quote_price(bil_mod.BIL_SYMBOL)
-        broker_bil = 0
-        try:
-            pos = client.position(bil_mod.BIL_SYMBOL)
-            if isinstance(pos, dict) and pos.get("qty") not in (None, ""):
-                broker_bil = max(0, int(float(pos["qty"])))
-        except Exception as exc:
-            print(f"morning: BIL position lookup failed ({exc}); using "
-                  "the ledger", file=sys.stderr)
-            broker_bil = None
+        park_sym = bil_mod.parking_symbol()
+        bil_price = data.quote_price(park_sym)
+        broker_bil = _parking_broker_qty(client, park_sym)
         bil_fields = _real_bil_fields(
             state, returns["equity"], bil_price=bil_price,
             account=account, account_returns=returns,
             broker_bil_held=broker_bil)
+        # GAPFADE SPY parking: a switch BIL -> SPY (or SPY -> BIL) must
+        # flatten the sleeve's OWN shares of the PREVIOUS instrument. Its
+        # broker qty and ITS OWN quote are looked up here; nothing of the
+        # previous instrument is added to the universe either.
+        cur_sym = park_sym
+        prior_sym = bil_mod.prior_parking_symbol(cur_sym)
+        if prior_sym:
+            prior_qty = _parking_broker_qty(client, prior_sym)
+            prior_px = data.quote_price(prior_sym)
+            # no prior quote => no flatten today (re-park after it settles)
+            _p_held = bil_mod.bil_qty_for(
+                state.intents(), prior_sym, broker_held=prior_qty)
+            if _p_held > 0:
+                bil_fields["prior_parking_symbol"] = prior_sym
+                bil_fields["prior_parking_held"] = _p_held
+                bil_fields["prior_parking_price"] = (
+                    prior_px if _prev_quote_ok(prior_px) else None)
+        unfilled = sum(
+            1 for r in state.intents()
+            if isinstance(r, dict) and r.get("kind") == "bil"
+            and str(r.get("side", "")).lower() == "sell"
+            and r.get("submitted") and not r.get("fill_price")
+            and r.get("symbol")
+            and str(r.get("symbol")).upper() != cur_sym)
+        if unfilled:
+            bil_fields["prior_parking_unfilled_sells"] = unfilled
+            bil_fields.setdefault(
+                "prior_parking_symbol",
+                bil_mod.prior_parking_symbol(park_sym) or None)
+        if prior_sym and prior_px is not None:
+            bil_fields.setdefault("prior_parking_price", prior_px)
+        accounts_fields = _usable_capital_fields(
+            state, returns, account, bil_fields)
         log_event(state, "morning", day, _now(now).isoformat(),
-                  bil_parking="on", bil_held=bil_fields["bil_shares_held"],
+                  bil_parking="on", bil_symbol=park_sym,
+                  bil_held=bil_fields["bil_shares_held"],
                   bil_price=bil_fields["bil_price"],
                   sleeve_cash=bil_fields["sleeve_cash"],
-                  bil_reason=bil_fields["bil_reason"])
+                  bil_reason=bil_fields["bil_reason"],
+                  prior_symbol=bil_fields.get("prior_parking_symbol"),
+                  prior_held=bil_fields.get("prior_parking_held", 0),
+                  usable_equity=accounts_fields.get("equity"),
+                  usable_buying_power=accounts_fields.get("buying_power"))
+    _eq = returns["equity"]
+    _bp = returns["buying_power"]
+    if "equity" in accounts_fields:
+        _eq = accounts_fields["equity"]
+        _bp = accounts_fields["buying_power"]
     return RealMorningInputs(
         day=day, trading_days=_trading_days(client, day),
         universe=universe, prior_close=prior,
@@ -1464,7 +1623,7 @@ def _build_real_morning(args, state, client, now,
         expected_open_all=opens,
         earnings=calendar, eligible_clean=clean, vols=vols,
         atr14={s: v for s, v in atr.items() if v is not None},
-        equity=returns["equity"], buying_power=returns["buying_power"],
+        equity=_eq, buying_power=_bp,
         sent_at=_now(now).isoformat(), _data=data, **bil_fields)
 
 
