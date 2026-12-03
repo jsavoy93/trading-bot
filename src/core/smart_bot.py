@@ -5447,22 +5447,26 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         value left behind after the flag is turned off.
         """
         try:
-            with open(allocation_policy.sleeve_cash_state_path(),
-                      "r", encoding="utf-8") as fh:
-                payload = json.load(fh)
+            qty, status = allocation_policy.read_sleeve_cash_state_with_status()
         except Exception as e:
-            logging.warning(
-                f"⚠️ Allocation: sleeve cash state unreadable ({e})")
-            return {}
-        try:
-            if not allocation_policy.sleeve_cash_state_is_fresh(payload):
-                return {}   # stale / no day => same as no file
-            return allocation_policy.sleeve_cash_qty(
-                allocation_policy.bil_qty_from_payload(payload))
-        except Exception as e:
-            logging.warning(
+            self._warn_sleeve_state_once(
                 f"⚠️ Allocation: sleeve attribution skipped ({e})")
             return {}
+        # GFCASH-BIL-LOGFIX: no file is the NORMAL flag-OFF state, so it is
+        # silent; only an existing-but-corrupt file warns, once per process.
+        if status == allocation_policy.SLEEVE_STATE_CORRUPT:
+            self._warn_sleeve_state_once(
+                "⚠️ Allocation: sleeve cash state unreadable "
+                f"({allocation_policy.sleeve_cash_state_path()}); "
+                "treating as no sleeve evidence")
+        return qty
+
+    def _warn_sleeve_state_once(self, message: str) -> None:
+        """Rate-limit the (rare) sleeve-state warning to once per process."""
+        if getattr(SmartTradingBot, "_sleeve_state_warning_emitted", False):
+            return
+        SmartTradingBot._sleeve_state_warning_emitted = True
+        logging.warning(message)
 
     def get_position_ownership(self, force_refresh: bool = False) -> Dict[str, Any]:
         """Classify every broker position: own / swing / unattributed / sleeve."""

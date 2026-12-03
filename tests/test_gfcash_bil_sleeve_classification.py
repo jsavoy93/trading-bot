@@ -247,3 +247,61 @@ def test_bot_sleeve_qty_drops_stale_or_missing_day(tmp_path, monkeypatch):
                 _MISSING):
         _write_day(p, 291, day)
         assert bot.get_sleeve_cash_qty() == {}, day
+
+
+# --- GFCASH-BIL-LOGFIX: quiet missing file, rate-limited corrupt warning --
+
+@pytest.fixture
+def _reset_sleeve_warn():
+    from src.core.smart_bot import SmartTradingBot
+    SmartTradingBot._sleeve_state_warning_emitted = False
+    yield
+    SmartTradingBot._sleeve_state_warning_emitted = False
+
+
+def _sleeve_warnings(caplog):
+    return [r for r in caplog.records
+            if r.levelno >= 30 and "sleeve" in r.getMessage().lower()]
+
+
+def test_bot_missing_state_file_logs_nothing(tmp_path, monkeypatch, caplog,
+                                            _reset_sleeve_warn):
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE",
+                       str(tmp_path / "absent.json"))
+    bot = _bot_with()
+    with caplog.at_level(0):
+        for _ in range(3):
+            assert bot.get_sleeve_cash_qty() == {}
+    assert _sleeve_warnings(caplog) == []
+    out = bot.get_position_ownership(force_refresh=True)
+    assert out["by_symbol"]["BIL"]["classification"] == ap.UNATTRIBUTED
+    assert out["long_term_book_mv"] == pytest.approx(29_100.0 + 10_711.23)
+
+
+def test_bot_corrupt_state_file_warns_once(tmp_path, monkeypatch, caplog,
+                                          _reset_sleeve_warn):
+    p = tmp_path / "bil_sleeve_state.json"
+    p.write_text("{broken", encoding="utf-8")
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    bot = _bot_with()
+    with caplog.at_level(0):
+        results = [bot.get_sleeve_cash_qty() for _ in range(5)]
+    assert results == [{}] * 5
+    assert len(_sleeve_warnings(caplog)) == 1
+    # fail-closed attribution unchanged vs main: BIL stays UNATTRIBUTED
+    out = bot.get_position_ownership(force_refresh=True)
+    assert out["by_symbol"]["BIL"]["classification"] == ap.UNATTRIBUTED
+    assert out["long_term_book_mv"] == pytest.approx(29_100.0 + 10_711.23)
+
+
+def test_read_sleeve_cash_state_with_status(tmp_path, monkeypatch):
+    p = tmp_path / "bil_sleeve_state.json"
+    monkeypatch.setenv("GAPFADE_SLEEVE_BIL_STATE", str(p))
+    assert ap.read_sleeve_cash_state_with_status() == ({},
+                                                       ap.SLEEVE_STATE_MISSING)
+    _write(p, 291)
+    assert ap.read_sleeve_cash_state_with_status() == (
+        {"BIL": 291}, ap.SLEEVE_STATE_OK)
+    p.write_text("{broken", encoding="utf-8")
+    assert ap.read_sleeve_cash_state_with_status() == (
+        {}, ap.SLEEVE_STATE_CORRUPT)
