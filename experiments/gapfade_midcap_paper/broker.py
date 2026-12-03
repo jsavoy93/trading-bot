@@ -3,7 +3,8 @@
 `MarketData` / `Broker` stay the protocols the runner is written against.
 Part 2 implements them over Alpaca PAPER:
   - `marketdata.AlpacaMarketData`  (snapshots + daily bars + membership)
-  - `AlpacaPaperBroker` (below)    (OPG market orders, gf_mid- ids)
+  - `AlpacaPaperBroker` (below)    (market orders with the configured
+                                    time-in-force, gf_mid- ids)
 Both are built by `make_data()` / `make_broker()`. They refuse to run
 unless `guards.check_paper_only()` passes; the broker re-runs that guard
 before every single submit.
@@ -60,19 +61,25 @@ class UnwiredBroker:
             "behind check_paper_only().")
 
 
-ORDER_TIF = alpaca.ORDER_TIF        # 'opg'
+# Historical name, kept for importers: the unchanged default. The TIF that
+# actually goes in the order body is resolved per submit by
+# alpaca.resolve_order_tif() (GAPFADE_ORDER_TIF, default 'day').
+ORDER_TIF = alpaca.ORDER_TIF
 ORDER_TYPE = alpaca.ORDER_TYPE      # 'market'
 COID_PREFIX = "gf_mid-"
 
 
 class PaperBroker:
-    """`Broker` over a PAPER Alpaca account. OPG market orders only.
+    """`Broker` over a PAPER Alpaca account. Market orders whose
+    time_in_force is GAPFADE_ORDER_TIF ('day' by default, 'opg' allowed).
 
-    `submit_opg_buy` / `submit_opg_sell` return Alpaca's order dict
+    `submit_opg_buy` / `submit_opg_sell` (names are historical — the
+    payload's time_in_force is what matters) return Alpaca's order dict
     ({id, client_order_id, status, ...}). `check_paper_only()` runs before
     every submit; a failure raises `guards.GuardError` (exit code 2 at the
-    CLI). Orders are never cancelled or re-priced — a missed OPG order is
-    reported as missed by the after-close pass.
+    CLI). An invalid GAPFADE_ORDER_TIF raises `alpaca.OrderTifError` before
+    the order is sent. Orders are never cancelled or re-priced — an
+    unfilled order is reported as missed by the after-close pass.
     """
 
     def __init__(self, client, guard_kwargs: dict | None = None):
@@ -92,8 +99,11 @@ class PaperBroker:
                 f"refusing {side} {sym}: client_order_id must carry the "
                 f"{COID_PREFIX} prefix")
         guards.check_paper_only(**self._guard_kwargs)
+        # one shared read of GAPFADE_ORDER_TIF; a bad value fails closed
+        # here, before any order reaches the broker
+        tif = alpaca.resolve_order_tif()
         body = {"symbol": sym, "qty": str(int(qty)), "side": side,
-                "type": ORDER_TYPE, "time_in_force": ORDER_TIF,
+                "type": ORDER_TYPE, "time_in_force": tif,
                 "client_order_id": client_order_id}
         return self.client.submit_order(body)
 

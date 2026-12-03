@@ -80,8 +80,8 @@ def test_live_endpoint_env_cannot_switch_the_url():
         os.environ.pop("ALPACA_TRADING_URL", None)
 
 
-def test_order_body_is_opg_market_and_lookup_by_client_id(tmp_path,
-                                                         monkeypatch):
+def test_order_body_is_day_market_by_default_and_lookup_by_client_id(
+        tmp_path, monkeypatch):
     monkeypatch.setenv("TRADING_BOT_PAPER_ONLY", "1")
     monkeypatch.setenv("GAPFADE_MIDCAP_KILL_FILE", str(tmp_path / "kill"))
     sess_routes = {
@@ -92,14 +92,15 @@ def test_order_body_is_opg_market_and_lookup_by_client_id(tmp_path,
             "id": "o-1", "status": "filled", "filled_qty": "5",
             "filled_avg_price": "10.5"}),
     }
+    monkeypatch.delenv("GAPFADE_ORDER_TIF", raising=False)
     c = client(sess_routes)
     order = c.submit_order({"symbol": "AAA", "qty": "5", "side": "buy",
-                            "type": "market", "time_in_force": "opg",
+                            "type": "market", "time_in_force": "day",
                             "client_order_id": "gf_mid-AAA-buy-20261102-1"})
     assert order["id"] == "o-1"
     sent = [call for call in c.sess.calls if call["method"] == "POST"][0]
     assert sent["json"]["type"] == "market"
-    assert sent["json"]["time_in_force"] == "opg"
+    assert sent["json"]["time_in_force"] == "day"
     got = c.order_by_client_id("gf_mid-AAA-buy-20261102-1")
     assert got["status"] == "filled"
     assert c.sess.calls[-1]["params"] == {
@@ -161,7 +162,8 @@ def paper_env(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_paper_broker_submits_opg_orders(paper_env):
+def test_paper_broker_submits_day_market_orders(paper_env, monkeypatch):
+    monkeypatch.delenv("GAPFADE_ORDER_TIF", raising=False)
     cl = FakeAccountClient()
     pb = broker.PaperBroker(cl)
     out = pb.submit_opg_buy("AAA", 3, "gf_mid-AAA-buy-20261102-1")
@@ -169,8 +171,49 @@ def test_paper_broker_submits_opg_orders(paper_env):
     assert cl.submitted[0]["side"] == "buy"
     assert pb.submit_opg_sell("AAA", 3, "gf_mid-AAA-sell-20261103-1")
     assert cl.submitted[1]["side"] == "sell"
-    assert cl.submitted[1]["time_in_force"] == "opg"
+    # default (GAPFADE_ORDER_TIF unset) is DAY for paper
+    assert cl.submitted[1]["time_in_force"] == "day"
     assert pb.equity() == 2500.0 and pb.buying_power() == 1000.0
+
+
+def test_paper_broker_submits_opg_orders_when_configured(paper_env,
+                                                         monkeypatch):
+    monkeypatch.setenv("GAPFADE_ORDER_TIF", "OPG")
+    cl = FakeAccountClient()
+    pb = broker.PaperBroker(cl)
+    pb.submit_opg_buy("AAA", 3, "gf_mid-AAA-buy-20261102-1")
+    pb.submit_opg_sell("AAA", 3, "gf_mid-AAA-sell-20261103-1")
+    assert [o["time_in_force"] for o in cl.submitted] == ["opg", "opg"]
+    assert [o["type"] for o in cl.submitted] == ["market", "market"]
+
+
+@pytest.mark.parametrize("raw", ["auction", "opgs", "dayy", "", "  ",
+                                 "loc"])
+def test_order_tif_invalid_or_empty_fails_closed_no_submit(paper_env,
+                                                           monkeypatch, raw):
+    """A set-but-unsupported GAPFADE_ORDER_TIF raises BEFORE any submit."""
+    monkeypatch.setenv("GAPFADE_ORDER_TIF", raw)
+    cl = FakeAccountClient()
+    pb = broker.PaperBroker(cl)
+    if not raw.strip():
+        # empty / whitespace-only is rejected the same way as a typo
+        with pytest.raises(alpaca.OrderTifError):
+            pb.submit_opg_buy("AAA", 1, "gf_mid-AAA-buy-20261102-1")
+    else:
+        with pytest.raises(alpaca.OrderTifError):
+            pb.submit_opg_sell("AAA", 1, "gf_mid-AAA-sell-20261103-1")
+    assert cl.submitted == []
+
+
+def test_resolve_order_tif_defaults_to_day_when_unset(monkeypatch):
+    monkeypatch.delenv("GAPFADE_ORDER_TIF", raising=False)
+    assert alpaca.resolve_order_tif() == "day"
+    assert alpaca.resolve_order_tif({}) == "day"
+
+
+def test_resolve_order_tif_is_case_insensitive(monkeypatch):
+    assert alpaca.resolve_order_tif({"GAPFADE_ORDER_TIF": "OPG"}) == "opg"
+    assert alpaca.resolve_order_tif({"GAPFADE_ORDER_TIF": " Day "}) == "day"
 
 
 def test_paper_broker_requires_paper_env(paper_env, monkeypatch):

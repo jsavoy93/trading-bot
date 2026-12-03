@@ -53,7 +53,7 @@ only.
 |---|---|
 | `rules.py` | Pure, I/O-free decision functions: gap filter, earnings skip, ranking/caps/sizing, exits + priority, ATR14 stop, shadow selection, costs, ET windows. |
 | `guards.py` | Paper-only guard: `TRADING_BOT_PAPER_ONLY=1`, URL hard-locked to `https://paper-api.alpaca.markets`, kill-switch file, exit code 2. |
-| `runner.py` | CLI. `--dry-run` is the DEFAULT (prints candidates, intended OPG buys/sells and shadows; zero orders). `--execute` is guarded. |
+| `runner.py` | CLI. `--dry-run` is the DEFAULT (prints candidates, intended DAY buys/sells and shadows; zero orders). `--execute` is guarded. |
 | `news_filter.py` | GFNEWS-002 no-overnight-news entry filter (SEC EDGAR + Yahoo analyst actions, fail closed). |
 | `state.py` | Small JSON state store under `/root/trading-data/gapfade-midcap-paper/` (override `GAPFADE_MIDCAP_STATE_DIR` or `--state-dir`). Never the live DB. |
 | `broker.py` | Part-2 boundary: `MarketData` / `Broker` protocols; part-1 stubs raise `NotWired`. |
@@ -73,6 +73,35 @@ membership (Wikipedia/Slickcharts), Yahoo Finance earnings via `yfinance` and
 Alpaca PAPER market data — using the PAPER credential pair, and prints the
 plan. Only `--execute` (order placement) requires the env, the locked paper
 URL and an absent kill switch.
+
+## Order time-in-force — `GAPFADE_ORDER_TIF` (default DAY)
+
+Every order (entry buys, exit sells and BIL parking incl. flatten) is a
+**market order** submitted by 09:28 ET with a configurable time-in-force:
+
+| `GAPFADE_ORDER_TIF` | Meaning |
+|---|---|
+| unset | **`day`** — the default |
+| `day` | DAY market order (case-insensitive) |
+| `opg` | OPG market order (case-insensitive) |
+| anything else / empty | **fails closed** (`alpaca.OrderTifError`) before any order is sent |
+
+Why paper defaults to **DAY**: Alpaca's paper engine does not simulate the
+opening auction — an OPG order fills at the current quote and is cancelled
+~30 s after the open if it has not filled, which silently lost real paper
+fills on 2026-12-03. A DAY order queued before 09:28 ET fills shortly after
+09:30 ET; a fill at 09:31 ET is a **normal fill**, recorded as filled (never
+chased). An unfilled / expired / cancelled DAY order in the after-close pass
+is recorded as missed and never re-submitted.
+
+A live account can set `GAPFADE_ORDER_TIF=opg` when the auction print is
+what it wants. The fills are then compared with the official daily open and
+logged as `FILL_SLIPPAGE` (`official_open` / `slippage` are `null` when the
+daily bar is not available yet). Example drop-in (not installed):
+`Environment=GAPFADE_ORDER_TIF=opg`.
+
+Only `alpaca.resolve_order_tif()` reads the env var; `broker._submit` calls
+it for every order, so entries, exits and parking share one setting.
 
 ## Trading-day (holiday) guard — fail closed
 
@@ -116,7 +145,7 @@ python experiments/gapfade_midcap_paper/runner.py --pass morning
 python experiments/gapfade_midcap_paper/runner.py \
     --inputs inputs.json --pass morning --seed 1
 
-# guarded execute (places OPG orders on the PAPER account)
+# guarded execute (places DAY orders on the PAPER account; GAPFADE_ORDER_TIF=opg opts into OPG)
 TRADING_BOT_PAPER_ONLY=1 python experiments/gapfade_midcap_paper/runner.py --execute
 ```
 

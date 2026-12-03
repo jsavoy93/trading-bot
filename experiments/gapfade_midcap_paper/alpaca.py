@@ -17,9 +17,15 @@ Client style mirrors /root/strat-swing/experiments/strat_023/live_paper_runner.p
     order id only),
   * 429 -> back off and retry; 401/403 -> fail loudly.
 
-Orders are always OPG (market-on-open): {type: market, time_in_force: opg}.
-They are in before 09:28 ET and are NEVER cancelled/re-priced after the open
-(an unfilled OPG order is simply reported as missed).
+Orders are always market orders ({type: market}) with a configurable
+time-in-force, from env GAPFADE_ORDER_TIF: 'day' (DEFAULT) or 'opg'
+(case-insensitive). Paper defaults to DAY because Alpaca's paper engine does
+not simulate the opening auction: an OPG order fills at the current quote and
+is cancelled ~30 s after the open if it has not filled, which lost real paper
+fills on 2026-12-03. DAY is queued before 09:28 ET and fills shortly after
+09:30 ET (a normal fill, not a miss). Live accounts can set opg when the
+auction is what they want. Orders are NEVER cancelled/re-priced after the
+open (an unfilled order is simply reported as missed).
 
 Usage evidence (part 2 deliverable 1): every payload the runner consumed can
 be dumped for the README/diagnostics with `--dump-json`, which prints only
@@ -39,7 +45,35 @@ WORKSPACE_PAPER_ENV = Path("/root/.openclaw/workspace/trading-bot/.env")
 DATA_API_URL = "https://data.alpaca.markets"
 COID_PREFIX = "gf_mid-"
 ORDER_TYPE = "market"
-ORDER_TIF = "opg"
+ORDER_TIF_ENV = "GAPFADE_ORDER_TIF"
+ORDER_TIF_ALLOWED = ("opg", "day")
+ORDER_TIF_DEFAULT = "day"
+# Historical: kept for importers that read it; it is the unchanged default.
+ORDER_TIF = ORDER_TIF_DEFAULT
+
+
+class OrderTifError(ValueError):
+    """GAPFADE_ORDER_TIF holds an unsupported value (fail closed)."""
+
+
+def resolve_order_tif(env: dict | None = None) -> str:
+    """The one place GAPFADE_ORDER_TIF is read: 'day' (default) or 'opg'.
+
+    Unset => 'day' (paper OPG is not safe). Set-but-empty or any value
+    outside ORDER_TIF_ALLOWED raises OrderTifError: no silent fallback, so
+    a typo can never quietly submit a different TIF than intended.
+    """
+    src = os.environ if env is None else env
+    raw = src.get(ORDER_TIF_ENV)
+    if raw is None:
+        return ORDER_TIF_DEFAULT
+    value = str(raw).strip().lower()
+    if value not in ORDER_TIF_ALLOWED:
+        raise OrderTifError(
+            f"{ORDER_TIF_ENV}={raw!r} is not supported; use one of "
+            f"{', '.join(ORDER_TIF_ALLOWED)} (or unset for "
+            f"{ORDER_TIF_DEFAULT!r})")
+    return value
 SNAPSHOT_BATCH_SIZE = 200      # symbols per /v2/stocks/snapshots request
 
 

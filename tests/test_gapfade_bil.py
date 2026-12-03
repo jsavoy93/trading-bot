@@ -327,7 +327,7 @@ def test_print_plan_shows_bil(tmp_path, monkeypatch, capsys):
     plan = runner.plan_morning(st, r.as_signal_inputs, rng=random.Random(3))
     runner._print_plan(plan)
     out = capsys.readouterr().out
-    assert "BIL(OPG)  buy BIL qty=291" in out
+    assert "BIL(DAY)  buy BIL qty=291" in out
 
 
 # --- GFCASH-BIL staleness: the hand-off file expires ----------------------

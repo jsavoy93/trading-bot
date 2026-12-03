@@ -138,6 +138,10 @@ class RealMorningInputs:
     prior_parking_held: int = 0
     prior_parking_unfilled_sells: int = 0
     prior_parking_price: float | None = None
+    # official-open lookups for the fill-vs-open slippage log default to
+    # `day`; the real build overrides it with the session the orders
+    # actually settle in (a pre-open run may resolve the previous session)
+    submit_day: str | None = None
     _data: object = field(default=None, repr=False)
 
     def as_signal_inputs(self) -> MorningInputs:
@@ -698,7 +702,8 @@ def _bil_order_exists(state: StateStore, broker, order) -> bool:
 def execute_morning(state: StateStore, plan: dict, broker, data,
                     inp: RealMorningInputs, now=None,
                     started: float | None = None) -> int:
-    """Submit the morning OPG plan: BIL cash orders FIRST, then gap-fade
+    """Submit the morning market plan (GAPFADE_ORDER_TIF, default day):
+    BIL cash orders FIRST, then gap-fade
     SELLS, then BUYS, all by 09:28 ET.
 
     BIL orders are cash management only: they are recorded with
@@ -715,6 +720,9 @@ def execute_morning(state: StateStore, plan: dict, broker, data,
     delays = getattr(data, "delays", None) or {}
     day = plan["day"]
     submitted = 0
+    # fill-vs-official-open log only makes sense once the session is open;
+    # a pre-open rerun (the morning timer) leaves it to the after-close pass
+    log_slippage = (_now(now).hour, _now(now).minute) >= (9, 30)
 
     def _submit_one(order, *, kind="real", counts_as_entry=False):
         """Shared bookkeeping for one morning order; returns submitted/n."""
@@ -793,8 +801,11 @@ def execute_morning(state: StateStore, plan: dict, broker, data,
                 state.record_entry(day, 1)
             _log_shadows(state, plan, order, inp, day)
         else:
-            _log_intent(state, order, _fill(resp), day=day,
-                        expected_open=order.price_ref)
+            rec = _log_intent(state, order, _fill(resp), day=day,
+                              expected_open=order.price_ref)
+        if log_slippage:
+            _log_fill_slippage(state, state.intent(order.client_order_id)
+                               or rec, day, data)
         return 1
 
     # BIL cash orders first (they fund the gap-fade buys), then the
@@ -868,11 +879,14 @@ def _register_bil_event(plan: dict, ev: dict) -> None:
 
 
 def _flush_bil_events(state: StateStore, plan: dict, pass_name: str,
-                      ts: str) -> int:
+                      ts: str, data=None) -> int:
     """Write every pending BIL_ORDER event to events.log; returns the count.
 
     Called by the real morning pass AFTER execute_morning so one line per
     BIL order/skip reaches events.log (event type ``BIL_ORDER`` only).
+    When `data` is given and the session is already open, a filled BIL
+    (parking) order that already has its broker fill also gets its
+    FILL_SLIPPAGE line here; otherwise the after-close pass logs it.
     """
     evs = plan.pop("_bil_events_to_log", []) or []
     for ev in evs:
@@ -881,6 +895,11 @@ def _flush_bil_events(state: StateStore, plan: dict, pass_name: str,
         body["event"] = "BIL_ORDER"
         log_event(state, pass_name, plan.get("day", ""), ts, **body)
     plan.pop("_bil_event_keys", None)
+    if data is not None:
+        day = str(plan.get("day") or "")
+        for rec in list(state.intents()):
+            if isinstance(rec, dict) and rec.get("kind") == "bil":
+                _log_fill_slippage(state, rec, day, data)
     return len(evs)
 
 
@@ -924,7 +943,8 @@ def _log_shadows(state: StateStore, plan: dict, order, inp: RealMorningInputs,
         state.add_shadow(rec)
 
 
-def _reconcile_bil_fills(state: StateStore, broker) -> dict:
+def _reconcile_bil_fills(state: StateStore, broker,
+                         data=None) -> dict:
     """Settle today's BIL orders with the BROKER's fills (incl. partials).
 
     BIL is cash management, never a gap-fade position: every ``kind='bil'``
@@ -962,12 +982,15 @@ def _reconcile_bil_fills(state: StateStore, broker) -> dict:
         fill = _fill(order)
         if not fill.get("order_status") and rec.get("fill_price"):
             continue                       # nothing new, keep the record
+        was_filled = int(rec.get("fill_qty") or 0) > 0
         rec["order_status"] = fill["order_status"]
         rec["fill_qty"] = fill["filled_qty"]
         rec["fill_price"] = fill["fill_price"]
         rec["fill_time"] = fill["fill_time"]
         rec["order_id"] = fill["order_id"] or rec.get("order_id")
         rec["missed"] = bool(fill["missed"])
+        if fill["filled"] and not was_filled:
+            _log_fill_slippage(state, rec, str(rec.get("day") or ""), data)
         intended = int(rec.get("qty") or 0)
         filled = int(fill.get("filled_qty") or 0)
         if filled >= intended > 0:
@@ -1033,7 +1056,10 @@ def execute_after_close(state: StateStore, plan: dict, broker, data,
                "pending_exits": len(plan.get("pending_exits", []))}
 
     for rec in list(state.intents()):
-        if rec.get("kind") != "real" or rec.get("fill_price"):
+        # An order that is no longer filled (re-read as unfilled/different
+        # fill) must be reset, so we never keep treating a stale fill as
+        # terminal. A DAY fill after 09:30 ET is simply a fill here.
+        if rec.get("kind") != "real":
             continue
         coid = rec.get("client_order_id")
         order = None
@@ -1044,15 +1070,27 @@ def execute_after_close(state: StateStore, plan: dict, broker, data,
                 print(f"after_close: fill lookup {coid} failed ({exc})",
                       file=sys.stderr)
                 continue
+        before = (rec.get("fill_price"), int(rec.get("fill_qty") or 0),
+                  bool(rec.get("missed")))
         fill = _fill(order)
         rec["order_status"] = fill["order_status"]
         rec["fill_qty"] = fill["filled_qty"]
         rec["fill_price"] = fill["fill_price"]
         rec["fill_time"] = fill["fill_time"]
+        # A DAY order queued before the open often fills ~30-90 s after
+        # 09:30 ET; any filled_qty > 0 is a normal fill, never a miss.
         rec["missed"] = bool(not fill["filled"])
+        after = (rec.get("fill_price"), int(rec.get("fill_qty") or 0),
+                 bool(rec.get("missed")))
+        if before == after:
+            continue                       # already settled: not new
         summary["settled_entries"] += 1
-        summary["filled_entries"] += int(fill["filled"])
-        summary["missed_entries"] += int(not fill["filled"])
+        if fill["filled"] and before[1] == 0:
+            summary["filled_entries"] += 1
+        if not fill["filled"] and before[1] == 0 and not before[2]:
+            summary["missed_entries"] += 1
+        if fill["filled"]:
+            _log_fill_slippage(state, rec, day, data)
 
     # 2. entries -> positions (stop from ATR14 as of t-1)
     for rec in list(state.intents()):
@@ -1062,6 +1100,12 @@ def execute_after_close(state: StateStore, plan: dict, broker, data,
             continue
         sym = rec["symbol"].upper()
         if sym in state.positions():
+            # a deferred DAY fill may change the real entry price; a DAY
+            # fill is a quote after the open, never an official-open print
+            pos = state.positions()[sym]
+            if _position_is_fresh(pos, rec):
+                pos["entry_price"] = float(rec["fill_price"])
+                pos["qty"] = int(rec["fill_qty"])
             continue
         atr = None
         if hasattr(data, "atr14"):
@@ -1107,7 +1151,7 @@ def execute_after_close(state: StateStore, plan: dict, broker, data,
     state.data["pending_exits"] = list(plan.get("pending_exits", []))
 
     # 4b. GFCASH-BIL fills / partial fills -> the ledger (never a position)
-    summary["bil"] = _reconcile_bil_fills(state, broker)
+    summary["bil"] = _reconcile_bil_fills(state, broker, data)
 
     # 5. shadows
     sh = settle_shadows(state, data, day, inp.trading_days, bars)
@@ -1119,6 +1163,89 @@ def execute_after_close(state: StateStore, plan: dict, broker, data,
 
 def _no_atr(symbol, day):
     return None
+
+
+def _position_is_fresh(pos: dict, rec: dict) -> bool:
+    """True when `pos` was opened by THIS intent (an older position with
+    the same symbol is never re-priced from a new intent record)."""
+    return (str(pos.get("client_order_id") or "") == str(
+        rec.get("client_order_id") or "")
+        and str(pos.get("entry_day") or "") == str(rec.get("day") or ""))
+
+
+_SLIPPAGE_LOGGED = "slippage_logged"
+
+
+def _official_open_for(data, symbol: str, day: str) -> float | None:
+    """The session's official open (Alpaca daily bar `o`), or None when the
+    bar is not available yet (a bar for another day is not used: the
+    source may fall back to the most recent bar)."""
+    if not day or data is None:
+        return None
+    bar = _safe_official(data, symbol, day)
+    if not isinstance(bar, dict):
+        return None
+    if bar.get("date") and str(bar["date"])[:10] != str(day)[:10]:
+        return None                        # not this session's bar
+    try:
+        return float(bar["open"]) if bar.get("open") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _configured_order_tif() -> str | None:
+    """The configured TIF for the log (None when the env value is bad; the
+    submit path fails closed long before this matters)."""
+    try:
+        from experiments.gapfade_midcap_paper import alpaca as alpaca_mod
+        return alpaca_mod.resolve_order_tif()
+    except Exception:
+        return None
+
+
+def _log_fill_slippage(state: StateStore, rec: dict, day: str,
+                       data=None, pass_name: str = "after_close") -> bool:
+    """Append ONE FILL_SLIPPAGE line (fill vs official open) for a filled
+    morning order: entries, exit sells and every parking buy/sell/flatten
+    (kind bil) alike. Idempotent per client_order_id (state flag set).
+
+    The broker fill price is the REAL fill (a DAY fill is a quote after the
+    open, never an auction print); the official open comes from
+    MarketData.official_bar(). When the bar is not there yet the fill is
+    still logged with official_open/slippage null (the after-close pass
+    picks the open up once Alpaca has the daily bar).
+    """
+    if not isinstance(rec, dict) or rec.get("kind") not in ("real", "bil"):
+        return False
+    px = rec.get("fill_price")
+    qty = rec.get("fill_qty")
+    if not px or not qty or rec.get(_SLIPPAGE_LOGGED):
+        return False
+    sym = str(rec.get("symbol") or "").upper()
+    if not sym:
+        return False
+    day_s = str(day or rec.get("day") or "")
+    open_px = _official_open_for(data, sym, day_s) if day_s else None
+    fields = {
+        "event": "FILL_SLIPPAGE",
+        "tif": _configured_order_tif(),
+        "side": rec.get("side"), "symbol": sym, "qty": int(qty),
+        "client_order_id": rec.get("client_order_id"),
+        "kind": rec.get("kind"), "reason": rec.get("reason"),
+        "fill_price": float(px),
+        "fill_time": rec.get("fill_time"),
+        "official_open": open_px,
+        "slippage": round(float(px) - open_px, 6) if open_px else None,
+        "slippage_frac": (round(float(px) / open_px - 1.0, 8)
+                          if open_px else None),
+    }
+    if open_px is None:
+        # TODO(2026-12): the official daily bar was not available yet; the
+        # fill stands, the open/slippage stay null
+        fields["note"] = "no_official_open_yet"
+    log_event(state, pass_name, day_s, _now().isoformat(), **fields)
+    rec[_SLIPPAGE_LOGGED] = day_s or True
+    return True
 
 
 def shadow_stops(state: StateStore, data, day: str) -> int:
@@ -1309,15 +1436,22 @@ def _print_plan(plan: dict) -> None:
           f"buys={len(plan['buys'])} shadows={len(plan['shadows'])}"
           + (f" bil={len(plan.get('bil_orders') or [])}"
              if plan.get("bil_orders") else ""))
+    # the TIF shown is the configured one (GAPFADE_ORDER_TIF, default day);
+    # an invalid value is reported here and still fails closed at submit
+    from experiments.gapfade_midcap_paper import alpaca as alpaca_mod
+    try:
+        tif = alpaca_mod.resolve_order_tif().upper()
+    except Exception as exc:
+        tif = f"INVALID({exc})"
     for o in plan.get("bil_orders") or []:
-        print(f"  {o.symbol}(OPG)  {o.side} {o.symbol} qty={o.qty} "
+        print(f"  {o.symbol}({tif})  {o.side} {o.symbol} qty={o.qty} "
               f"reason={o.reason} ref={o.price_ref} "
               f"coid={o.client_order_id}")
     for o in plan["sells"]:
-        print(f"  SELL(OPG) {o.symbol} qty={o.qty} reason={o.reason} "
+        print(f"  SELL({tif}) {o.symbol} qty={o.qty} reason={o.reason} "
               f"ref={o.price_ref} coid={o.client_order_id}")
     for o in plan["buys"]:
-        print(f"  BUY(OPG)  {o.symbol} qty={o.qty} ref={o.price_ref:.2f} "
+        print(f"  BUY({tif})  {o.symbol} qty={o.qty} ref={o.price_ref:.2f} "
               f"coid={o.client_order_id}")
     for s in plan["shadows"]:
         print(f"  SHADOW(not ordered) {s['kind']} {s['symbol']} "
@@ -1624,7 +1758,8 @@ def _build_real_morning(args, state, client, now,
         earnings=calendar, eligible_clean=clean, vols=vols,
         atr14={s: v for s, v in atr.items() if v is not None},
         equity=_eq, buying_power=_bp,
-        sent_at=_now(now).isoformat(), _data=data, **bil_fields)
+        sent_at=_now(now).isoformat(), submit_day=day,
+        _data=data, **bil_fields)
 
 
 def _real_bil_fields(state: StateStore, equity: float,
@@ -1869,7 +2004,8 @@ def _run_real(args, pass_name, state, now, execute: bool) -> int:
             args, client=client), inp._data, inp, now=now)
         _alpaca_news_shadow(state, plan, inp, now)   # GFNEWS-SHADOW (log only)
         n_bil = _flush_bil_events(state, plan, "morning",
-                                  _now(now).isoformat())
+                                  _now(now).isoformat(),
+                                  data=(inp._data if execute else None))
         state.record_pass(plan["day"], "morning", _now(now).isoformat())
         state.save()
         extra = {}
@@ -1883,7 +2019,12 @@ def _run_real(args, pass_name, state, now, execute: bool) -> int:
                   skipped=plan.get("skipped", {}),
                   dropped_shadows=plan.get("dropped_shadows", []),
                   **extra)
-        print(f"morning: submitted {n} OPG order(s); state saved")
+        try:
+            _tif = alpaca_mod.resolve_order_tif().upper()
+        except Exception:
+            _tif = "UNKNOWN"
+        print(f"morning: submitted {n} {_tif} (morning market) order(s); "
+              "state saved")
         return 0
 
     # Settle only a CLOSED session: on an early-close day that is the

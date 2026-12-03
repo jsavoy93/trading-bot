@@ -230,7 +230,7 @@ def test_cli_default_is_dry_run_and_places_zero_orders(tmp_path, monkeypatch,
     out = capsys.readouterr().out
     assert rc == 0
     assert "DRY RUN — zero orders placed" in out
-    assert "BUY(OPG)  AAA" in out and "BUY(OPG)  BBB" in out
+    assert "BUY(DAY)  AAA" in out and "BUY(DAY)  BBB" in out
     assert not (tmp_path / "state.json").exists()   # state not written
 
 
