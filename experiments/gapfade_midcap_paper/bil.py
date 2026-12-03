@@ -377,7 +377,7 @@ def prior_parking_qty(intents, *, broker_held=None, symbol=None,
     broker's position in that symbol by the caller's ``broker_held``.
     """
     cur = parking_symbol(symbol)
-    prior = str(prior_symbol or "").strip().upper() or None
+    prior = str(prior_symbol or "").strip().upper() or prior_parking_symbol(symbol)
     if prior is None or prior == cur:
         return None, 0
     qty = bil_qty(intents, broker_held=broker_held, symbol=prior)

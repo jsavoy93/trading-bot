@@ -28,7 +28,9 @@ def _position(symbol, qty, market_value):
 def test_sleeve_cash_qty_sanitizes():
     assert ap.sleeve_cash_qty({"BIL": 291}) == {"BIL": 291}
     assert ap.sleeve_cash_qty({"BIL": "12"}) == {"BIL": 12}
-    assert ap.sleeve_cash_qty({"BIL": 0, "SPY": 10}) == {}
+    # GAPFADE SPY parking: SPY is a sleeve-safe symbol now; a 0 is dropped
+    assert ap.sleeve_cash_qty({"BIL": 0, "SPY": 10}) == {"SPY": 10}
+    assert ap.sleeve_cash_qty({"SPY": "x"}) == {}
     assert ap.sleeve_cash_qty({"BIL": "x"}) == {}
     assert ap.sleeve_cash_qty(None) == {}
 
@@ -81,6 +83,28 @@ def test_attribution_capped_at_min_file_and_broker():
         sleeve_qty={"BIL": 291})
     assert out2["sleeve_mv"] == pytest.approx(10_000.0)
     assert out2["unattributed_mv"] == 0.0
+
+
+def test_spy_attributed_only_with_state_file_proof():
+    # broker SPY with no state-file proof stays unattributed (never sold by
+    # the main bot and counted in the budget), exactly like any other name.
+    out = ap.classify_positions(
+        [_position("SPY", 10, 6_000.0)], own_net={}, swing_symbols=set())
+    assert out["by_symbol"]["SPY"]["classification"] == ap.UNATTRIBUTED
+    assert out["sleeve_mv"] == 0.0
+    # proven state-file SPY is SLEEVE, capped at min(file, broker)
+    out2 = ap.classify_positions(
+        [_position("SPY", 12, 7_200.0)], own_net={}, swing_symbols=set(),
+        sleeve_qty={"SPY": 10})
+    assert out2["by_symbol"]["SPY"]["classification"] == ap.SLEEVE
+    assert out2["by_symbol"]["SPY"]["sleeve_qty"] == pytest.approx(10)
+    assert out2["sleeve_mv"] == pytest.approx(6_000.0)
+    assert out2["long_term_book_mv"] == pytest.approx(1_200.0)
+    # BIL still works alongside
+    out3 = ap.classify_positions(
+        [_position("BIL", 5, 500.0)], own_net={}, swing_symbols=set(),
+        sleeve_qty={"BIL": 5})
+    assert out3["by_symbol"]["BIL"]["classification"] == ap.SLEEVE
 
 
 def test_classification_without_sleeve_qty_is_unchanged():
