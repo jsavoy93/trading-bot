@@ -136,6 +136,7 @@ class RealMorningInputs:
     prior_parking_symbol: str | None = None
     prior_parking_held: int = 0
     prior_parking_unfilled_sells: int = 0
+    prior_parking_price: float | None = None
     _data: object = field(default=None, repr=False)
 
     def as_signal_inputs(self) -> MorningInputs:
@@ -156,7 +157,8 @@ class RealMorningInputs:
             bil_price=self.bil_price, bil_reason=self.bil_reason,
             prior_parking_symbol=self.prior_parking_symbol,
             prior_parking_held=self.prior_parking_held,
-            prior_parking_unfilled_sells=self.prior_parking_unfilled_sells
+            prior_parking_unfilled_sells=self.prior_parking_unfilled_sells,
+            prior_parking_price=self.prior_parking_price
         )
 
 
@@ -478,6 +480,7 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                 bil_price=inp.bil_price,
                 symbol=bil_mod.parking_symbol(),
                 prior_symbol=getattr(inp, "prior_parking_symbol", None),
+                prior_price=getattr(inp, "prior_parking_price", None),
                 prior_held=int(getattr(inp, "prior_parking_held", 0) or 0),
                 unfilled_sells=int(getattr(
                     inp, "prior_parking_unfilled_sells", 0) or 0),
@@ -1430,6 +1433,35 @@ def _session_close_hour(session: dict) -> tuple[int, int]:
             f"calendar close time unreadable: {close!r}") from exc
 
 
+def _prev_quote_ok(px) -> bool:
+    """True for a usable positive finite quote."""
+    try:
+        v = float(px)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
+
+
+def _parking_broker_qty(client, symbol) -> int | None:
+    """Broker shares of one parking instrument, or None when unreadable.
+
+    None means "unknown" -> the ledger alone decides (never an assumption
+    of 0, which would hide sleeve-owned shares from the flatten).
+    """
+    try:
+        pos = client.position(symbol)
+    except Exception as exc:
+        print(f"morning: {symbol} position lookup failed ({exc}); "
+              "using the ledger", file=sys.stderr)
+        return None
+    if not isinstance(pos, dict) or pos.get("qty") in (None, ""):
+        return 0
+    try:
+        return max(0, int(float(pos["qty"])))
+    except (TypeError, ValueError):
+        return None
+
+
 def _build_real_morning(args, state, client, now,
                         session: dict | None = None) -> RealMorningInputs:
     from experiments.gapfade_midcap_paper import earnings as earnings_mod
@@ -1467,32 +1499,67 @@ def _build_real_morning(args, state, client, now,
         returns = {"equity": 0.0, "buying_power": 0.0, "cash": 0.0}
         account = None
     clean = set(data.eligible_clean(day, calendar))
-    bil_fields = {}
+    bil_fields: dict = {}
+    accounts_fields: dict = {"sleeve_unused": 1}
     if park_idle_in_bil_enabled():
         from experiments.gapfade_midcap_paper import bil as bil_mod
-        # BIL quote: a snapshot for the cash instrument ONLY -- it is never
+        # Park quote: a snapshot for the cash instrument ONLY -- it is never
         # added to the universe, bars or candidates.
         park_sym = bil_mod.parking_symbol()
         bil_price = data.quote_price(park_sym)
-        broker_bil = 0
-        try:
-            pos = client.position(park_sym)
-            if isinstance(pos, dict) and pos.get("qty") not in (None, ""):
-                broker_bil = max(0, int(float(pos["qty"])))
-        except Exception as exc:
-            print(f"morning: {park_sym} position lookup failed ({exc}); "
-                  "using the ledger", file=sys.stderr)
-            broker_bil = None
+        broker_bil = _parking_broker_qty(client, park_sym)
         bil_fields = _real_bil_fields(
             state, returns["equity"], bil_price=bil_price,
             account=account, account_returns=returns,
             broker_bil_held=broker_bil)
+        # GAPFADE SPY parking: a switch BIL -> SPY (or SPY -> BIL) must
+        # flatten the sleeve's OWN shares of the PREVIOUS instrument. Its
+        # broker qty and ITS OWN quote are looked up here; nothing of the
+        # previous instrument is added to the universe either.
+        cur_sym = park_sym
+        prior_sym = bil_mod.prior_parking_symbol(cur_sym)
+        if prior_sym:
+            prior_qty = _parking_broker_qty(client, prior_sym)
+            prior_px = data.quote_price(prior_sym)
+            # no prior quote => no flatten today (re-park after it settles)
+            _p_held = bil_mod.bil_qty_for(
+                state.intents(), prior_sym, broker_held=prior_qty)
+            if _p_held > 0:
+                bil_fields["prior_parking_symbol"] = prior_sym
+                bil_fields["prior_parking_held"] = _p_held
+                bil_fields["prior_parking_price"] = (
+                    prior_px if _prev_quote_ok(prior_px) else None)
+        unfilled = sum(
+            1 for r in state.intents()
+            if isinstance(r, dict) and r.get("kind") == "bil"
+            and str(r.get("side", "")).lower() == "sell"
+            and r.get("submitted") and not r.get("fill_price")
+            and r.get("symbol")
+            and str(r.get("symbol")).upper() != cur_sym)
+        if unfilled:
+            bil_fields["prior_parking_unfilled_sells"] = unfilled
+            bil_fields.setdefault(
+                "prior_parking_symbol",
+                bil_mod.prior_parking_symbol(park_sym) or None)
+        if prior_sym and prior_px is not None:
+            bil_fields.setdefault("prior_parking_price", prior_px)
+        accounts_fields = _usable_capital_fields(
+            state, returns, account, bil_fields)
         log_event(state, "morning", day, _now(now).isoformat(),
                   bil_parking="on", bil_symbol=park_sym,
                   bil_held=bil_fields["bil_shares_held"],
                   bil_price=bil_fields["bil_price"],
                   sleeve_cash=bil_fields["sleeve_cash"],
-                  bil_reason=bil_fields["bil_reason"])
+                  bil_reason=bil_fields["bil_reason"],
+                  prior_symbol=bil_fields.get("prior_parking_symbol"),
+                  prior_held=bil_fields.get("prior_parking_held", 0),
+                  usable_equity=accounts_fields.get("equity"),
+                  usable_buying_power=accounts_fields.get("buying_power"))
+    _eq = returns["equity"]
+    _bp = returns["buying_power"]
+    if "equity" in accounts_fields:
+        _eq = accounts_fields["equity"]
+        _bp = accounts_fields["buying_power"]
     return RealMorningInputs(
         day=day, trading_days=_trading_days(client, day),
         universe=universe, prior_close=prior,
@@ -1500,7 +1567,7 @@ def _build_real_morning(args, state, client, now,
         expected_open_all=opens,
         earnings=calendar, eligible_clean=clean, vols=vols,
         atr14={s: v for s, v in atr.items() if v is not None},
-        equity=returns["equity"], buying_power=returns["buying_power"],
+        equity=_eq, buying_power=_bp,
         sent_at=_now(now).isoformat(), _data=data, **bil_fields)
 
 

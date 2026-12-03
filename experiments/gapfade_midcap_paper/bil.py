@@ -352,6 +352,17 @@ def bil_qty_for(intents, sym, *, broker_held=None) -> int:
     return bil_qty(intents, broker_held=broker_held, symbol=sym)
 
 
+def prior_parking_symbol(current=None) -> str | None:
+    """The parking instrument a switch leaves behind, else None.
+
+    SPY parking ships after BIL: with ``GAPFADE_PARK_SYMBOL=SPY`` the sleeve
+    may still hold BIL bought while the default was BIL, so BIL is the prior
+    instrument to flatten. With the default (BIL) there is no prior.
+    """
+    cur = parking_symbol(current)
+    return BIL_SYMBOL if cur != BIL_SYMBOL else None
+
+
 def prior_parking_qty(intents, *, broker_held=None, symbol=None,
                       prior_symbol=None) -> tuple[str | None, int]:
     """Sleeve-owned qty of a PREVIOUS parking instrument (switch BIL -> SPY).
@@ -411,7 +422,7 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
          sleeve_open_notional: float | None = None,
          buffer_pct: float | None = None, symbol: str | None = None,
          prior_symbol: str | None = None, prior_held: int = 0,
-         unfilled_sells: int = 0) -> dict:
+         unfilled_sells: int = 0, prior_price: float | None = None) -> dict:
     """Decide the BIL orders for one morning (pure).
 
     Returns ``{"orders": [PlannedOrder], "events": [event dict],
@@ -447,8 +458,9 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                "shares": int(shares),
                "reason": reason, "day": str(day),
                "price": float(price) if price is not None else None,
-               "client_order_id": (bil_client_order_id(side, day, reason)
-                                   if int(shares) > 0 else None),
+               "client_order_id": (bil_client_order_id(
+                   side, day, reason, symbol=ev_sym)
+                   if int(shares) > 0 else None),
                "parking_symbol": ev_sym}
         rec.update(extra)
         return rec
@@ -535,8 +547,23 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
                                         "an unfilled sale; re-park after "
                                         "it settles")]}
         sold = min(prior_held, parked)
+        # the flatten sells the OLD instrument at ITS OWN quote (never the
+        # new parking symbol's price); no prior quote = re-park later.
+        try:
+            pp = float(prior_price)
+            prior_ok = math.isfinite(pp) and pp > 0
+        except (TypeError, ValueError):
+            prior_ok = False
+        if not prior_ok:
+            return {"orders": [], "buffer": buffer,
+                    "target_shares": held, "cash": cash,
+                    "prior_symbol": prior, "prior_held": prior_held,
+                    "events": [_ev("sell", 0, "switch_funding",
+                                   _symbol=prior,
+                                   note="no quote for the previous parking "
+                                        "instrument; flatten skipped")]}
         return {"orders": [_bil_order("sell", sold, "switch_funding",
-                                      day, price, prior)],
+                                      day, pp, prior)],
                 "buffer": buffer, "target_shares": held, "cash": cash,
                 "prior_symbol": prior, "prior_held": prior_held,
                 "events": [_ev("sell", sold, "switch_funding",
@@ -607,22 +634,35 @@ def plan(*, day: str, sleeve_equity: float, buying_power: float,
 
 def _bil_order(side, qty, reason, day, ref_price, symbol=None):
     from experiments.gapfade_midcap_paper.runner import PlannedOrder
-    return PlannedOrder(side=side, symbol=parking_symbol(symbol), qty=int(qty),
+    # an explicit symbol is used AS GIVEN (the flatten sells the PREVIOUS
+    # instrument); only the default (current parking) goes through
+    # parking_symbol().
+    want = (str(symbol).strip().upper() if symbol else parking_symbol())
+    return PlannedOrder(side=side, symbol=want, qty=int(qty),
                         reason=reason,
                         client_order_id=bil_client_order_id(
-                            side, day, reason),
+                            side, day, reason, symbol=want),
                         price_ref=float(ref_price))
 
 
-def bil_client_order_id(side, day, reason, qty=None) -> str:
+def bil_client_order_id(side, day, reason, qty=None,
+                        symbol=None) -> str:
     """Stable BIL order key: side + day + reason, NEVER the quantity.
 
     A forced rerun with a changed size or price must reuse the same key so
     the executor/broker idempotency returns the existing order instead of
-    placing a second one.
+    placing a second one. When ``symbol`` is an instrument OTHER than the
+    current parking symbol (the BIL -> SPY flatten), the symbol is part of
+    the key: "sell/switch_funding" for the old and the new instrument must
+    never share one key.
     """
     d = str(day).replace("-", "")
-    return f"{rules.COID_PREFIX}bil-{str(side).lower()}-{d}-{reason}"
+    key = f"{rules.COID_PREFIX}bil-{str(side).lower()}-{d}-{reason}"
+    cur = parking_symbol()
+    sym = str(symbol).strip().upper() if symbol else cur
+    if sym != cur:
+        key = f"{key}-{sym.lower()}"
+    return key
 
 
 def bil_client_order_prefix(day) -> str:
