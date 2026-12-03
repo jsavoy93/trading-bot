@@ -1609,9 +1609,20 @@ def _alpaca_news_shadow(state: StateStore, plan: dict, inp, now) -> None:
             as shadow_mod
         if not shadow_mod.shadow_enabled():
             return
-        bought = {o.symbol for o in plan.get("buys", [])}
+        # Only entries ACTUALLY submitted this morning count as bought:
+        # execute_morning records a submitted buy as an intent with
+        # side="buy", kind="real", submitted=True and day==plan day.
+        day = plan.get("day") or inp.day
+        bought = {str(r.get("symbol")).upper()
+                  for r in state.intents()
+                  if isinstance(r, dict)
+                  and r.get("side") == "buy"
+                  and r.get("kind") == "real"
+                  and r.get("submitted") is True
+                  and str(r.get("day")) == str(day)
+                  and r.get("symbol")}
         shadow_mod.shadow_check(
-            et_day=plan.get("day") or inp.day,
+            et_day=day,
             data_dir=state.dir,
             candidates=plan.get("news_candidates") or [],
             trading_days=list(getattr(inp, "trading_days", None)

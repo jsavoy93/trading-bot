@@ -318,6 +318,46 @@ no-network dry runs; it is never hardcoded and `--execute` refuses it.
    conservative mid-cap assumption (spread + impact + slippage); the report
    script can re-price the same records at 10 bps (`--cost-bps 10`).
 
+## GFNEWS-SHADOW: Alpaca news snapshot (log only)
+
+Alpaca's news history only starts ~2026-04-29, so it cannot be
+backtested against the trial. Instead, set the env flag
+`GAPFADE_ALPACA_NEWS_SHADOW` to `1` (accepts `1/true/yes/on`,
+**default OFF**) and every morning pass records what Alpaca's news feed said about
+each gap-down candidate that reached the GFNEWS-002 news filter
+(`GET /v1beta` + `1/news`, same window as the filter: prior trading day
+16:00 ET .. entry day 09:30 ET).
+
+- It runs **after** the morning OPG orders are submitted and only
+  writes `<state-dir>/alpaca_news_shadow.jsonl` (one line per
+  candidate: `et_day`, `logged_at`, `symbol`, `gap`, `status`,
+  `gfnews_decision {decision, reason}`, `bought`, `alpaca_ok`,
+  `error`, `n_articles`, `articles[{id, created_at, updated_at,
+  source, headline, symbols}]`). No content bodies are stored.
+  Articles are attributed **per symbol**: one batched GET covers the
+  whole candidate list, but an article is logged on a symbol's line
+  only if that symbol appears (case-insensitive) in the article's own
+  `symbols` list, so `n_articles` counts that symbol's articles.
+  `bought` is true only for entries actually submitted that morning.
+- It never changes a trading decision, an order, state.json,
+  events.log, BIL parking or the main bot; every failure is caught
+  and logged as `alpaca_ok=false` plus one warning line.
+- It uses the same Alpaca PAPER key pair the runner already loads;
+  keys are never printed, logged or committed.
+
+After a year, compare the two filters with the read-only analyzer:
+
+```
+python3 -m experiments.gapfade_midcap_paper.analyze_alpaca_news_shadow \
+    [--state-dir DIR] [--shadow-jsonl FILE] [--cost-bps 27] [--json]
+```
+
+It prints, for names actually bought, count / avg net return / win
+rate split by `n_articles>0` vs `==0`, using the same net model as
+`report_pnl.py`. It reads files only and writes nothing.
+
+Do not enable it via systemd drop-ins; it is a research flag only.
+
 ## Early stop (flag only)
 
 `early_stop.py` trips when, after **≥150 real fills** (and ≥100 shadow

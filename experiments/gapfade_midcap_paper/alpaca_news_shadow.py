@@ -144,7 +144,11 @@ def fetch_news(session, headers: str | dict, data_url: str, symbols: list[str],
                 aid = str(art.get("id") or "")
                 if not aid or aid in articles:
                     continue
-                articles[aid] = article_brief(art)
+                tags = art.get("symbols") or []
+                if isinstance(tags, str):
+                    tags = [tags]
+                tagged = {str(t).strip().upper() for t in tags if t}
+                articles[aid] = (article_brief(art), tagged)
             token = body.get("next_page_token") or None
             if not token:
                 break
@@ -153,7 +157,8 @@ def fetch_news(session, headers: str | dict, data_url: str, symbols: list[str],
                 out[s] = {"ok": False, "error": missing[s], "articles": []}
             else:
                 out[s] = {"ok": True, "error": None,
-                          "articles": list(articles.values())}
+                          "articles": [brief for brief, tagged in
+                                       articles.values() if s in tagged]}
     return out
 
 

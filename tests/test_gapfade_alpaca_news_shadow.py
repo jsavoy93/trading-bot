@@ -6,6 +6,7 @@ order submission, fail-safe error lines + exactly one runner warning, the env
 flag matrix, and the read-only offline analyzer. tmp_path only.
 """
 
+import dataclasses
 import json
 import random
 import sys
@@ -137,6 +138,31 @@ def test_ac1_symbols_batched_into_one_request(on, tmp_path):
     assert sess.calls[0]["params"]["symbols"] == ",".join(syms)
 
 
+def test_ac1_batched_response_articles_are_attributed_per_symbol(
+        on, tmp_path):
+    """One batched request must NOT hand every article to every symbol."""
+    sess = FakeSession([{"news": [
+        art("a1", "2026-11-04T12:00:00Z", symbols=["AAA"]),
+        art("b1", "2026-11-04T12:30:00Z", symbols=["BBB"]),
+        art("ab1", "2026-11-04T13:00:00Z", symbols=["aaa", "BBB"]),
+        art("x1", "2026-11-04T13:10:00Z", symbols=["ZZZ"]),
+    ]}])
+    n = shadow.shadow_check(
+        et_day=DAY, data_dir=tmp_path, trading_days=DAYS,
+        candidates=[{"symbol": s, "gap": -0.05} for s in ("AAA", "BBB")],
+        session=sess)
+    assert n == 2
+    assert len(sess.calls) == 1                        # one batch
+    rows = {json.loads(x)["symbol"]: json.loads(x) for x in
+            (tmp_path / shadow.LOG_FILENAME).read_text().splitlines()}
+    assert {a["id"] for a in rows["AAA"]["articles"]} == {"a1", "ab1"}
+    assert {a["id"] for a in rows["BBB"]["articles"]} == {"b1", "ab1"}
+    assert rows["AAA"]["n_articles"] == 2
+    assert rows["BBB"]["n_articles"] == 2
+    assert all("x1" != a["id"]
+               for r in rows.values() for a in r["articles"])
+
+
 # --- AC2: jsonl schema -----------------------------------------------------
 def test_ac2_row_schema_and_articles_are_brief(on, tmp_path):
     sess = FakeSession([{"news": [
@@ -258,8 +284,17 @@ def test_ac3_hook_runs_after_orders_and_covers_allow_and_skip(
     st.load()
     plan = runner.plan_morning(st, r.as_signal_inputs, rng=random.Random(3),
                                news_filter=_skip_filter({"BBB": verdict}))
+    assert [o.symbol for o in plan["buys"]] == ["AAA"]
+    # Simulate a planned-but-unsubmitted entry: a second buy order whose
+    # submit is skipped as a duplicate BEFORE the buy loop runs, so the
+    # order is planned (in plan["buys"]) yet never submitted/recorded.
+    ghost = dataclasses.replace(plan["buys"][0], symbol="BBB",
+                                  client_order_id="gf_mid-BBB-buy-" + DAY +
+                                  "-1")
+    plan["buys"] = list(plan["buys"]) + [ghost]
+    st.record_order_id(ghost.client_order_id)        # -> "skip duplicate"
     runner.execute_morning(st, plan, OrderBroker(), Data(), r, now=EARLY)
-    assert order == [o.symbol for o in plan["buys"]]  # sanity
+    assert order == ["AAA"]                          # only AAA submitted
     order.clear()
     runner._alpaca_news_shadow(st, plan, r, EARLY)
     assert order, "shadow_check was not called"
@@ -270,7 +305,7 @@ def test_ac3_hook_runs_after_orders_and_covers_allow_and_skip(
     by = {c["symbol"]: c for c in kw["candidates"]}
     assert by["BBB"]["gfnews_reason"] == "overnight_news_sec"
     assert by["AAA"]["gfnews"] is None
-    assert kw["bought"] == {o.symbol for o in plan["buys"]}
+    assert kw["bought"] == {"AAA"}   # only the SUBMITTED entry, not BBB
     assert kw["data_dir"] == st.dir
 
 
