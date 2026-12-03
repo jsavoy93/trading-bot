@@ -96,6 +96,11 @@ class MorningInputs:
     bil_shares_held: int = 0
     bil_price: float | None = None
     bil_reason: str | None = None      # 'repark' after settled exits
+    # GAPFADE-SPARK instrument switch: sleeve-owned shares of a PREVIOUS
+    # parking ETF (BIL -> SPY) that must be sold before re-parking.
+    prior_parking_symbol: str | None = None
+    prior_parking_held: int = 0
+    prior_parking_unfilled_sells: int = 0
 
 
 @dataclass
@@ -128,6 +133,9 @@ class RealMorningInputs:
     bil_shares_held: int = 0
     bil_price: float | None = None
     bil_reason: str | None = None
+    prior_parking_symbol: str | None = None
+    prior_parking_held: int = 0
+    prior_parking_unfilled_sells: int = 0
     _data: object = field(default=None, repr=False)
 
     def as_signal_inputs(self) -> MorningInputs:
@@ -145,7 +153,11 @@ class RealMorningInputs:
             buying_power=self.buying_power,
             sleeve_cash=self.sleeve_cash,
             bil_shares_held=self.bil_shares_held,
-            bil_price=self.bil_price, bil_reason=self.bil_reason)
+            bil_price=self.bil_price, bil_reason=self.bil_reason,
+            prior_parking_symbol=self.prior_parking_symbol,
+            prior_parking_held=self.prior_parking_held,
+            prior_parking_unfilled_sells=self.prior_parking_unfilled_sells
+        )
 
 
 @dataclass
@@ -465,6 +477,10 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                 bil_shares_held=int(inp.bil_shares_held or 0),
                 bil_price=inp.bil_price,
                 symbol=bil_mod.parking_symbol(),
+                prior_symbol=getattr(inp, "prior_parking_symbol", None),
+                prior_held=int(getattr(inp, "prior_parking_held", 0) or 0),
+                unfilled_sells=int(getattr(
+                    inp, "prior_parking_unfilled_sells", 0) or 0),
                 sleeve_open_notional=open_notional(state, pos_map))
             bil_orders = list(bp.get("orders") or [])
             bil_events = list(bp.get("events") or [])
