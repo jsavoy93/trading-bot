@@ -25,6 +25,7 @@ filesystem or sleeps. Part 2 feeds it real bars/quotes and submits orders.
 
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -39,6 +40,8 @@ MAX_OPEN_POSITIONS = 10
 DEFAULT_SIZE_FRACTION = 0.03   # REBAL-40-50-10: 3% of paper equity per entry
                                # (was 1%); 10 open x 3% = the 30% total cap
 TOTAL_EXPOSURE_CAP_FRACTION = 0.30   # HARD cap: total GAPFADE exposure
+                                     # (env GAPFADE_SLEEVE_CAP_FRACTION
+                                     # overrides at runtime, default 0.30)
 MAX_OPEN_POSITIONS_PER_SYMBOL = 1
 STOP_ATR_MULT = 2.0
 ATR_PERIOD = 14
@@ -46,6 +49,64 @@ TIME_CAP_TRADING_DAYS = 3      # entry day = day 1
 SHADOW_VOL_LOOKBACK = 60       # close-to-close volatility window
 SHADOW_VOL_QUINTILES = 5
 DEFAULT_COST_BPS_PER_SIDE = 27.0   # research used 10 bps; see README
+
+# --- configurable size / sleeve cap (GAPFADE-SPARK) ----------------------
+# Defaults above are UNCHANGED; these env knobs let the deployed units
+# change them WITHOUT a code edit (precedence: CLI --size-fraction, then
+# GAPFADE_SIZE_FRACTION, then DEFAULT_SIZE_FRACTION; the cap has no CLI).
+SIZE_FRACTION_ENV = "GAPFADE_SIZE_FRACTION"
+SLEEVE_CAP_FRACTION_ENV = "GAPFADE_SLEEVE_CAP_FRACTION"
+SHRINK_TO_FIT_ENV = "GAPFADE_SHRINK_TO_FIT"
+
+
+def _env_fraction(name: str, default: float) -> float:
+    """A fraction from the env: finite and 0 < x <= 1, else ``default``."""
+    import os
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return float(default)
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return float(default)
+    if value != value or value in (float("inf"), float("-inf")) \
+            or not (0.0 < value <= 1.0):
+        return float(default)
+    return value
+
+
+def size_fraction(cli=None) -> float:
+    """Per-name entry size: CLI (if not left at the default) > env > 3%."""
+    if cli is not None:
+        try:
+            v = float(cli)
+        except (TypeError, ValueError):
+            v = None
+        if v is not None and v != DEFAULT_SIZE_FRACTION \
+                and v == v and 0.0 < v <= 1.0:
+            return v                    # explicit, non-default CLI wins
+    return _env_fraction(SIZE_FRACTION_ENV, DEFAULT_SIZE_FRACTION)
+
+
+def sleeve_cap_fraction() -> float:
+    """Sleeve total-exposure cap: GAPFADE_SLEEVE_CAP_FRACTION > 30%."""
+    return _env_fraction(SLEEVE_CAP_FRACTION_ENV,
+                         TOTAL_EXPOSURE_CAP_FRACTION)
+
+
+def shrink_to_fit_enabled(override=None) -> bool:
+    """GAPFADE_SHRINK_TO_FIT, default OFF (skip a name that breaks the cap).
+
+    ON = cash-limited shrinking (the backtest's rule): when that day's new
+    names would exceed the sleeve, shrink them equally, drop leftovers
+    that still cannot fit one share, worst gap first.
+    """
+    if override is not None:
+        return bool(override)
+    import os
+    raw = str(os.environ.get(SHRINK_TO_FIT_ENV, "")).strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
 
 # --- ET windows (DST-aware; never a fixed UTC hour) ----------------------
 MORNING_START = (9, 20)        # 09:20 ET
@@ -287,6 +348,7 @@ def rank_candidates(candidates: list[Candidate],
                     max_open: int = MAX_OPEN_POSITIONS,
                     total_open_notional: float = 0.0,
                     total_cap_fraction: float = TOTAL_EXPOSURE_CAP_FRACTION,
+                    shrink_to_fit: bool = False,
                     ) -> EntryDecision:
     """Rank gap signals and apply caps + sizing.
 
@@ -325,6 +387,13 @@ def rank_candidates(candidates: list[Candidate],
 
     # most negative gap first; tie-break by symbol for determinism
     signals.sort(key=lambda pair: (pair[0], pair[1].symbol))
+
+    if shrink_to_fit:
+        return _rank_shrink_to_fit(
+            signals, held_up=held_up, skipped=skipped, slots=slots,
+            room=room, equity=equity, buying_power=buying_power,
+            size_fraction=size_fraction, budget_left=budget_left,
+            entry_day=entry_day, entries_today=entries_today)
 
     seen: set[str] = set()
     for g, cand in signals:
@@ -369,6 +438,105 @@ def rank_candidates(candidates: list[Candidate],
     return EntryDecision(plans=tuple(plans), skipped=skipped,
                          remaining_slots_today=slots,
                          remaining_positions=room)
+
+
+def _rank_shrink_to_fit(signals, *, held_up, skipped, slots, room, equity,
+                        buying_power, size_fraction, budget_left, entry_day,
+                        entries_today) -> EntryDecision:
+    """Cash-limited equal shrinking (GAPFADE_SHRINK_TO_FIT, default OFF).
+
+    Rank order is worst-gap-first (``signals`` is already sorted). The
+    day's names that would break the sleeve are selected in rank order;
+    when their total (at full size) exceeds the budget every one is shrunk
+    to the same dollar notional ``budget / n`` (whole shares). A name that
+    then cannot buy one share is dropped and the rest re-shrunk, so the
+    remainder fills worst gap first. ``skipped[sym] = 'total_cap'`` for
+    every name shrunk and every name dropped for lack of room.
+    """
+    plans: list[EntryPlan] = []
+    eligible: list[tuple[float, object, int]] = []   # (gap, cand, full qty)
+    seen: set[str] = set()
+    for g, cand in signals:
+        sym = cand.symbol.upper()
+        if sym in seen:
+            continue
+        seen.add(sym)
+        if sym in held_up:
+            skipped[sym] = "already_held"
+            continue
+        if slots <= 0:
+            skipped[sym] = "daily_cap"
+            continue
+        if room <= 0:
+            skipped[sym] = "max_open"
+            continue
+        if budget_left is None:
+            skipped[sym] = "total_cap"
+            continue
+        qty = size_entry(equity, size_fraction, cand.expected_open,
+                         buying_power)
+        if qty < 1:
+            skipped[sym] = "size_zero"
+            continue
+        eligible.append((g, cand, qty))
+        slots -= 1
+        room -= 1
+
+    budget = max(0.0, float(budget_left or 0.0))
+    while eligible:
+        full = sum(q * float(c.expected_open) for _g, c, q in eligible)
+        if full <= budget + 1e-9:
+            chosen = eligible
+            break
+        per_name = budget / len(eligible)
+        kept, dropped = [], []
+        for item in eligible:
+            _g, cand, _q = item
+            if per_name + 1e-9 < float(cand.expected_open):
+                dropped.append(item)
+            else:
+                kept.append(item)
+        if not kept:
+            break
+        if len(kept) == len(eligible):
+            chosen = kept                    # shrunken; recompute below
+            break
+        for _g, cand, _q in dropped:         # no room even for one share
+            skipped[cand.symbol.upper()] = "total_cap"
+        eligible = kept
+
+    else:
+        chosen = []
+
+    per_name = (budget / len(chosen)) if chosen else 0.0
+    full_total = sum(q * float(c.expected_open) for _g, c, q in chosen)
+    shrink = chosen and full_total > budget + 1e-9
+    remaining = budget
+    for g, cand, full_qty in chosen:
+        price = float(cand.expected_open)
+        qty = full_qty
+        if shrink:
+            qty = int(math.floor(per_name / price + 1e-9))
+            qty = max(0, min(qty, int((remaining + 1e-9) // price)))
+            skipped[cand.symbol.upper()] = "total_cap"
+        if qty < 1:
+            skipped[cand.symbol.upper()] = "total_cap"
+            continue
+        notional = qty * price
+        cid = build_client_order_id(
+            cand.symbol.upper(), "buy", entry_day,
+            seq=entries_today + len(plans) + 1)
+        plans.append(EntryPlan(symbol=cand.symbol.upper(),
+                               entry_day=parse_date(entry_day),
+                               expected_open=price, gap=g, qty=qty,
+                               notional=notional, client_order_id=cid))
+        remaining -= notional
+        buying_power -= notional
+    slots_out = max(0, int(slots))
+    room_out = max(0, int(room))
+    return EntryDecision(plans=tuple(plans), skipped=skipped,
+                         remaining_slots_today=slots_out,
+                         remaining_positions=room_out)
 
 
 # --- exits ---------------------------------------------------------------
