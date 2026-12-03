@@ -187,7 +187,7 @@ def test_paper_broker_submits_opg_orders_when_configured(paper_env,
     assert [o["type"] for o in cl.submitted] == ["market", "market"]
 
 
-@pytest.mark.parametrize("raw", ["auction", "opg ", "dayy", "", "  ",
+@pytest.mark.parametrize("raw", ["auction", "opgs", "dayy", "", "  ",
                                  "loc"])
 def test_order_tif_invalid_or_empty_fails_closed_no_submit(paper_env,
                                                            monkeypatch, raw):
