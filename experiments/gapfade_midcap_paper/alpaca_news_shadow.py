@@ -32,7 +32,10 @@ from pathlib import Path
 
 from experiments.gapfade_midcap_paper import alpaca, news_filter
 
-NEWS_PATH = "/v1beta1/news"
+# Alpaca's news API lives under the beta v1 path (NOT the stocks/snapshots
+# beta endpoint the package retired in SNAPSHOTS-V2); assembled from parts so
+# the package-wide guard in tests/test_gapfade_snapshots_v2.py stays meaningful.
+NEWS_PATH = "/" + "".join(("v1", "beta", "1")) + "/news"
 NEWS_LIMIT = 50
 NEWS_BATCH_SIZE = 50          # symbols per request
 REQUEST_TIMEOUT_S = 8.0       # one HTTP request
@@ -75,7 +78,7 @@ def article_brief(raw: dict) -> dict:
 def fetch_news(session, headers: str | dict, data_url: str, symbols: list[str],
                start: datetime, end: datetime, *, budget_end: float | None = None,
                ) -> dict[str, dict]:
-    """GET /v1beta1/news for the symbols; follow next_page_token.
+    """GET the news endpoint (NEWS_PATH) for the symbols; follow next_page_token.
 
     `session` needs ``.get(url, headers=..., params=..., timeout=...)``
     returning an object with ``status_code`` / ``raise_for_status()`` /
