@@ -101,6 +101,7 @@ class MorningInputs:
     prior_parking_symbol: str | None = None
     prior_parking_held: int = 0
     prior_parking_unfilled_sells: int = 0
+    prior_parking_price: float | None = None
 
 
 @dataclass
@@ -276,6 +277,15 @@ def plan_morning(state: StateStore, inp: MorningInputs,
                   "this pass (fail-closed total cap)", file=sys.stderr)
             pos_map = None
             break
+
+    if pos_map is not None:
+        # GAPFADE SPY parking: the parking ETF is the sleeve's idle cash,
+        # never a gap-fade position -> it is excluded from exits, stops and
+        # P&L (it is never added to the universe either).
+        from experiments.gapfade_midcap_paper import bil as _bil_park
+        _park = _bil_park.parking_symbol().upper()
+        pos_map = {s: p for s, p in pos_map.items()
+                   if str(p.symbol).upper() != _park}
 
     sells: list[PlannedOrder] = []
     skip_reason_by_sym: dict[str, str] = {}
@@ -555,12 +565,15 @@ def _deferred_reason(state: StateStore, symbol: str) -> str:
 def plan_after_close(state: StateStore, inp: AfterCloseInputs) -> dict:
     """Record official bars: flag stop/time-cap exits for the next open."""
     day = rules.parse_date(inp.day)
+    from experiments.gapfade_midcap_paper import bil as _bil_park
+    _park = _bil_park.parking_symbol().upper()
     pos_list = [rules.Position(
         symbol=rec["symbol"], entry_day=rules.parse_date(rec["entry_day"]),
         entry_price=float(rec["entry_price"]), qty=int(rec["qty"]),
         stop_price=float(rec["stop_price"]),
         client_order_id=rec["client_order_id"])
-        for rec in state.positions().values()]
+        for rec in state.positions().values()
+        if str(rec.get("symbol") or "").upper() != _park]   # parking ETF not a position
     # calendar guard: pre-compute only the deferred (stop / time-cap)
     # symbols, and never let a decide_exit call below re-evaluate the
     # profit branch on a day whose open is already above entry.

@@ -324,7 +324,11 @@ def bil_qty(intents, *, broker_held=None, prefix: str | None = None,
         if not rec.get("submitted"):
             continue                      # rejected / never sent
         rec_sym = str(rec.get("symbol") or "").strip().upper()
-        if rec_sym and rec_sym != want:
+        # A record without a symbol predates symbol-aware ledgers: it is
+        # historical BIL, never whatever the current parking symbol is.
+        if not rec_sym:
+            rec_sym = "BIL"
+        if rec_sym != want:
             continue                      # a different parking instrument
         side = str(rec.get("side", "")).lower()
         filled = rec.get("fill_qty")

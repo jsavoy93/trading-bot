@@ -450,8 +450,9 @@ def _rank_shrink_to_fit(signals, *, held_up, skipped, slots, room, equity,
     when their total (at full size) exceeds the budget every one is shrunk
     to the same dollar notional ``budget / n`` (whole shares). A name that
     then cannot buy one share is dropped and the rest re-shrunk, so the
-    remainder fills worst gap first. ``skipped[sym] = 'total_cap'`` for
-    every name shrunk and every name dropped for lack of room.
+    remainder fills worst gap first. ``skipped[sym] = 'total_cap'`` only
+    for a name that is actually DROPPED (no room even for one share); a
+    name still bought at a shrunken size is planned, not skipped.
     """
     plans: list[EntryPlan] = []
     eligible: list[tuple[float, object, int]] = []   # (gap, cand, full qty)
@@ -518,7 +519,6 @@ def _rank_shrink_to_fit(signals, *, held_up, skipped, slots, room, equity,
         if shrink:
             qty = int(math.floor(per_name / price + 1e-9))
             qty = max(0, min(qty, int((remaining + 1e-9) // price)))
-            skipped[cand.symbol.upper()] = "total_cap"
         if qty < 1:
             skipped[cand.symbol.upper()] = "total_cap"
             continue
