@@ -1462,6 +1462,49 @@ def _parking_broker_qty(client, symbol) -> int | None:
         return None
 
 
+def _usable_capital_fields(state, returns, account, bil_fields) -> dict:
+    """Usable capital for SIZE and the 30% sleeve cap (GAPFADE SPY parking).
+
+    usable equity = account cash + GAPFADE open positions (entry notional)
+                    + the sleeve-owned PARKING market value
+    buying_power  = account CASH (Alpaca buying_power can exceed cash on
+                    margin; margin is never used by this sleeve).
+
+    The REST of the paper account is excluded: the main bot's own positions
+    (C4 MDT, RSI(2), CMA, BBB...) are never counted as sleeve capital and
+    are never sold to raise cash. Fail-closed: an unreadable exposure
+    returns {"equity": 0.0, "buying_power": 0.0} so no entry is placed.
+    Flag OFF => this helper is never called (today's behaviour).
+    """
+    rets = returns or {}
+    try:
+        cash = max(0.0, float(rets.get("cash") or 0.0))
+        eq = max(0.0, float(rets.get("equity") or 0.0))
+    except (TypeError, ValueError):
+        cash, eq = 0.0, 0.0
+    exposure = open_notional(state)
+    if exposure is None:
+        return {"equity": 0.0, "buying_power": 0.0,
+                "usable_cash": cash, "usable_exposure": None,
+                "usable_parked_mv": 0.0}
+    parked_mv = 0.0
+    try:
+        held = int(bil_fields.get("bil_shares_held") or 0)
+        px = bil_fields.get("bil_price")
+        if held > 0 and px is not None:
+            parked_mv += held * float(px)
+        pheld = int(bil_fields.get("prior_parking_held") or 0)
+        ppx = bil_fields.get("prior_parking_price")
+        if pheld > 0 and ppx is not None:
+            parked_mv += pheld * float(ppx)
+    except (TypeError, ValueError):
+        parked_mv = 0.0
+    usable = max(0.0, cash) + exposure + max(0.0, parked_mv)
+    return {"equity": usable, "buying_power": cash,
+            "usable_cash": cash, "usable_exposure": exposure,
+            "usable_parked_mv": parked_mv}
+
+
 def _build_real_morning(args, state, client, now,
                         session: dict | None = None) -> RealMorningInputs:
     from experiments.gapfade_midcap_paper import earnings as earnings_mod
