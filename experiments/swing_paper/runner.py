@@ -237,12 +237,15 @@ class AlpacaPaper:
                                          headers=self._headers(), timeout=30),
                 is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
         else:
-            _data_plan.acquire()
+            # Plus mode: byte-identical to main (one request, no retry,
+            # no limiter pacing).
             _data_plan.note_call()
-            r = _data_plan.call_with_retry(
-                lambda: self.session.get(url, params=base,
-                                         headers=self._headers(), timeout=30),
-                is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
+            r = self.session.get(
+                f"{DATA_URL}/v2/stocks/{symbol}/bars",
+                params={"timeframe": "1Day", "start": start.isoformat(),
+                        "end": end.isoformat(), "limit": 1000,
+                        "adjustment": "split"},
+                headers=self._headers(), timeout=30)
         if r.status_code != 200:
             return None
         rows = r.json().get("bars", [])
@@ -1551,7 +1554,7 @@ def run(args, clock=None):
     universal = set(args.symbols) | {t["symbol"] for t in state["open"].values()} | {"SPY"}
     universe = sorted(universal) if _data_plan.is_basic() else universal
     if _data_plan.is_basic():
-        _prefetch_bars(api, universal, now)
+        api._prefetch_bars(universal, now)
     for sym in universe:
         try:
             b = api.daily_bars(sym, now=now)

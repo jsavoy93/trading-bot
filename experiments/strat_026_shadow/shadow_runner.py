@@ -366,13 +366,11 @@ def fetch_bars(symbol: str, key: str, sec: str, session=None) -> pd.DataFrame | 
                                      headers=headers, params=p, timeout=60),
                     is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
             else:
-                _data_plan.acquire()
+                # Plus mode: byte-identical to main (one request, no retry,
+                # no limiter; 20 s sleep on 429 and continue).
                 _data_plan.note_call()
-                # 429: bounded shared backoff
-                r = _data_plan.call_with_retry(
-                    lambda: sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars",
-                                     headers=headers, params=p, timeout=60),
-                    is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
+                r = sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars", headers=headers,
+                             params=p, timeout=60)
                 if r.status_code == 429:
                     time.sleep(20)
                     continue
@@ -428,6 +426,14 @@ def universe_symbols() -> list[str]:
     return sorted({s for s in mod.POPULAR_LIQUID_US if s})
 
 
+def _resolve_spy(batch: dict, failed: set, key: str, sec: str):
+    """Basic mode: use the batched SPY frame only when SPY actually came back
+    from a successful chunk; otherwise fall back to a per-symbol fetch."""
+    if "SPY" in batch and "SPY" not in failed:
+        return batch.get("SPY")
+    return fetch_bars("SPY", key, sec)
+
+
 def main() -> int:
     # 1) OWN kill-switch (separate from strat023-c4-shadow)
     if KILL_SWITCH.exists():
@@ -453,7 +459,7 @@ def main() -> int:
         if _data_plan.is_basic():
             batch = fetch_bars_batch(list(symbols) + ["SPY"], key, sec)
             failed = batch.pop("_failed", set())
-            spy = batch.get("SPY")
+            spy = _resolve_spy(batch, failed, key, sec)
         else:
             batch, failed = {}, set()
             spy = fetch_bars("SPY", key, sec)

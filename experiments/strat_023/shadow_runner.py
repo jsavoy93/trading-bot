@@ -186,13 +186,11 @@ def fetch_bars(symbol: str, key: str, sec: str) -> pd.DataFrame | None:
                                      headers=headers, params=p, timeout=60),
                     is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
             else:
-                _data_plan.acquire()
+                # Plus mode: byte-identical to main (one request, no retry,
+                # no limiter; 20 s sleep on 429 and continue).
                 _data_plan.note_call()
-                # 429: bounded shared backoff
-                r = _data_plan.call_with_retry(
-                    lambda: sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars",
-                                     headers=headers, params=p, timeout=60),
-                    is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
+                r = sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars", headers=headers,
+                             params=p, timeout=60)
                 if r.status_code == 429:
                     time.sleep(20)
                     continue

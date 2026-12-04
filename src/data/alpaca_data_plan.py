@@ -520,22 +520,36 @@ def fetch_multi_bars(session_get: Callable[..., Any], url: str, headers: Any,
         params["limit"] = 10000
         page = 0
         failed = False
+        # Accumulate this chunk's rows privately; merge into ``out`` only if
+        # the whole chunk (every page) succeeded.
+        pending: Dict[str, List[Any]] = {}
         while True:
             current = dict(params)
-            resp = call_limited_with_retry(
-                lambda p=current: session_get(endpoint, params=p, headers=headers, timeout=30),
-                is_rate_limited=limit_of, acquire_fn=acquire_fn, note_fn=note_fn)
+            try:
+                resp = call_limited_with_retry(
+                    lambda p=current: session_get(endpoint, params=p, headers=headers, timeout=30),
+                    is_rate_limited=limit_of, acquire_fn=acquire_fn, note_fn=note_fn)
+            except Exception:
+                failed = True
+                break
             if getattr(resp, "status_code", None) != 200:
                 failed = True
                 break
             body = resp.json() or {}
             for sym, rows in (body.get("bars") or {}).items():
-                out.setdefault(sym, []).extend(rows or [])
+                pending.setdefault(sym, []).extend(rows or [])
             token = body.get("next_page_token")
             page += 1
-            if not token or page >= max_pages:
+            if not token:
+                break
+            if page >= max_pages:
+                # Truncation: more pages exist but we refuse to continue.
+                failed = True
                 break
             params["page_token"] = token
         if failed:
             errors.update(chunk)
+        else:
+            for sym, rows in pending.items():
+                out.setdefault(sym, []).extend(rows)
     return {"bars": out, "errors": errors}
