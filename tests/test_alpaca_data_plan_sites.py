@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -59,16 +60,30 @@ def basic(monkeypatch):
     monkeypatch.setenv("ALPACA_DATA_PLAN", "basic")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_plan_plus(monkeypatch):
+    """Tests that load a runner with importlib get a FRESH plan module
+    aliased as `_alpaca_data_plan_swing`; bind it to plus by default so the
+    autouse env cleanup above cannot leak a basic plan into them."""
+    yield
+    sys.modules.pop("_alpaca_data_plan_swing", None)
+
+
 @pytest.fixture
 def no_sleep(monkeypatch):
     sleeps = []
+    # Capture this file's TWO plan-module objects AND the freshly loaded copy
+    # each runner imports, so a real sleep is never taken.
+    old = time.sleep
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s) or None)
     for mod in (p, copy_plan):
         monkeypatch.setattr(mod.time, "sleep", lambda s: sleeps.append(s))
     return sleeps
 
 
 def _load(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
+    sys.modules.pop("_alpaca_data_plan_swing", None)
+    spec = importlib.util.spec_from_file_location(name, path)  # fresh plan copy
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -144,15 +159,33 @@ def test_swing_runner_429_exhausted_basic(monkeypatch, basic, no_sleep):
 
 
 def test_swing_runner_plus_429_no_retry(monkeypatch, no_sleep):
-    """Plus mode: the only 429 handling is the shared bounded backoff (no
-    extra feed/end/limiter change); exhaustion surfaces as today's None."""
+    """Plus mode: EXACTLY one request (no retry, no limiter pacing) and a
+    429 surfaces as today's None with params identical to main."""
     mod = _swing_runner()
     sess = Session([Resp(429)] * 8)
     api = _swing_client(mod, sess)
     assert api.daily_bars("AAPL", NOW) is None
-    assert len(sess.calls) == 5
+    assert len(sess.calls) == 1
     assert sess.calls[0]["params"]["end"] == NOW.isoformat()
+    assert sess.calls[0]["params"]["adjustment"] == "split"
     assert "feed" not in sess.calls[0]["params"]
+    assert no_sleep == []
+
+
+def test_swing_runner_basic_retry_acquires_and_counts_per_attempt(
+        monkeypatch, basic, no_sleep):
+    """Basic mode: every attempt (first + retries) goes through the limiter
+    and the counter exactly once."""
+    mod = _swing_runner()
+    plan = sys.modules["_alpaca_data_plan_swing"]
+    acq, notes = [], []
+    monkeypatch.setattr(plan, "acquire", lambda: acq.append(1))
+    monkeypatch.setattr(plan, "note_call", lambda n=1: notes.append(n))
+    sess = Session([Resp(429), Resp(429), Resp(200, {"bars": [
+        {"t": "x", "o": 1, "h": 1, "l": 1, "c": 5, "v": 100}]})])
+    api = _swing_client(mod, sess)
+    assert api.daily_bars("AAPL", NOW) is not None
+    assert len(sess.calls) == 3 and len(acq) == 3 and len(notes) == 3
 
 
 # ---------------------------------------------------------------- strat 023 / 026
@@ -224,6 +257,38 @@ def test_rest_fetch_basic_429_then_200(monkeypatch, basic, no_sleep,
         requests.Session = orig
     assert df is not None
     assert len(sess.calls) == 2
+
+
+@pytest.mark.parametrize("name,path,uses_session", [
+    ("s023", EXP / "strat_023/shadow_runner.py", False),
+    ("s026", EXP / "strat_026_shadow/shadow_runner.py", True),
+])
+def test_rest_fetch_plus_429_single_call_then_20s_sleep(
+        monkeypatch, no_sleep, name, path, uses_session):
+    """Plus mode keeps MAIN's behaviour: one call per attempt, a 20 s sleep
+    on 429 and the loop continues; the params carry no feed."""
+    mod = _load(path, f"rest_{name}_plus429")
+    mod.LOOKBACK_DAYS = getattr(mod, "LOOKBACK_DAYS", 30)
+    ok = Resp(200, {"bars": {"AAPL": [{"t": "x", "o": 1, "h": 1, "l": 1,
+                                      "c": 5, "v": 100}]},
+                    "next_page_token": None})
+    sess = Session([Resp(429), ok])
+    import requests
+    class Ctx:
+        def __enter__(self): return sess
+        def __exit__(self, *a): return False
+    orig = requests.Session
+    requests.Session = lambda *a, **k: Ctx()
+    try:
+        df = mod.fetch_bars("AAPL", "k", "s", session=sess) if uses_session \
+            else mod.fetch_bars("AAPL", "k", "s")
+    finally:
+        requests.Session = orig
+    assert df is not None and df["c"].iloc[0] == 5
+    assert len(sess.calls) == 2  # no retry inside a single attempt
+    # main's 20 s pause was used (the retry backoff is scaled, < 20)
+    assert 20 in list(no_sleep)
+    assert "feed" not in sess.calls[0]["params"]
 
 
 # ---------------------------------------------------------------- main bot

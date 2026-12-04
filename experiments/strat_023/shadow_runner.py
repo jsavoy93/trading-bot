@@ -211,6 +211,22 @@ def fetch_bars(symbol: str, key: str, sec: str) -> pd.DataFrame | None:
     return pd.DataFrame(bars)[["t", "o", "h", "l", "c", "v"]]
 
 
+def fetch_bars_batch(symbols, key: str, sec: str) -> dict:
+    """Basic-mode: ONE batched /v2/stocks/bars per <=100 symbols (free tier: ~4 chunks), paginated. Returns {SYMBOL: DataFrame[t,o,h,l,c,v]}; failed
+    chunks are returned in ``_failed`` so the caller does a per-symbol retry."""
+    headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec}
+    start = (datetime.now(timezone.utc) - pd.Timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    base = {"timeframe": "1Day", "start": start, "adjustment": "raw"}
+    import requests
+    with requests.Session() as sess:
+        res = _data_plan.fetch_multi_bars(sess.get, ALPACA_DATA_URL, headers,
+                                          list(symbols), base)
+    out = {sym: pd.DataFrame(rows)[["t", "o", "h", "l", "c", "v"]]
+           for sym, rows in (res.get("bars") or {}).items() if rows}
+    out["_failed"] = set(res.get("errors") or ())
+    return out
+
+
 def load_fixture_bars(fixture_dir: Path) -> dict[str, pd.DataFrame]:
     """CSVs in strat_022 data format (t,o,h,l,c,v) — used by tests and manual
     dry-runs; no network."""
@@ -401,13 +417,21 @@ def main() -> int:
         symbols = universe_symbols()
         print(f"fetching {len(symbols)} symbols from Alpaca PAPER data API")
         bars = {}
-        for i, sym in enumerate(symbols):
+        if _data_plan.is_basic():
+            batch = fetch_bars_batch(symbols, key, sec)
+            failed = batch.pop("_failed", set())
+            bars.update(batch)
+            todo = [s for s in symbols if s not in bars or s in failed]
+        else:
+            todo = list(symbols)
+        for i, sym in enumerate(todo):
             df = fetch_bars(sym, key, sec)
             if df is not None:
                 bars[sym] = df
             if (i + 1) % 50 == 0:
-                print(f"  {i+1}/{len(symbols)} fetched")
-            time.sleep(0.35)
+                print(f"  {i+1}/{len(todo)} fetched")
+            if not _data_plan.is_basic():
+                time.sleep(0.35)
     summary = run_once(DB_PATH, bars)
     print("shadow run complete:", summary)
     print(f"db: {DB_PATH}")

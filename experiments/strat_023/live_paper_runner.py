@@ -900,12 +900,18 @@ def main() -> int:
         print(f"fetching {len(symbols)} symbols from Alpaca paper data API")
         bars = {}
         _paced = not sr._data_plan.is_basic()  # basic: the shared limiter paces
-        for i, sym in enumerate(symbols):
+        if not _paced:
+            _batch = sr.fetch_bars_batch(symbols, key, sec)
+            _failed = _batch.pop("_failed", set())
+            bars.update(_batch)
+        _todo = list(symbols) if _paced else [s for s in symbols
+                                              if s not in bars or s in _failed]
+        for i, sym in enumerate(_todo):
             df = sr.fetch_bars(sym, key, sec)
             if df is not None:
                 bars[sym] = df
             if (i + 1) % 50 == 0:
-                print(f"  {i+1}/{len(symbols)} fetched")
+                print(f"  {i+1}/{len(_todo)} fetched")
             if _paced:
                 time.sleep(0.35)
     api = PaperAPI(*sr.load_paper_env())
