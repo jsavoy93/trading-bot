@@ -8907,12 +8907,6 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         except:
             pass
 
-        try:
-            logging.info(_data_plan.summary_line("cycle"))
-            _data_plan.reset_counter()
-        except Exception:
-            pass
-
         # Store loop stats for continuous mode tracking
         self._last_loop_trades = trades_executed
         self._last_loop_opportunities = opportunities
@@ -10729,6 +10723,11 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
                     # Run analysis
                     ai_enabled = use_ai if use_ai is not None else self.ai.is_configured
                     result = self.run_analysis(max_symbols=max_symbols, max_trades=max_trades, use_ai=ai_enabled)
+                    try:
+                        logging.info(_data_plan.summary_line("cycle"))
+                        _data_plan.reset_counter()
+                    except Exception:
+                        pass
 
                     # Track performance
                     loop_end = datetime.now(timezone.utc)
