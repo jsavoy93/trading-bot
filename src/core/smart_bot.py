@@ -234,6 +234,7 @@ from core import settings_service
 from core import order_lifecycle
 from core import allocation_policy
 from core import market_calendar
+import data.alpaca_data_plan as _data_plan
 
 
 # ---------------------------------------------------------------------------
@@ -2835,15 +2836,25 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         try:
             end_date = datetime.now()
             start_date = end_date - timedelta(days=100)
+            _plan_kwargs = _data_plan.bars_kwargs()
+            if _plan_kwargs:
+                end_date = _data_plan.clamp_end(end_date)
 
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Day,
                 start=start_date,
-                end=end_date
+                end=end_date,
+                **_plan_kwargs
             )
-
-            barset = self.data_client.get_stock_bars(request)
+            if _data_plan.is_basic():
+                barset = _data_plan.call_limited_with_retry(
+                    lambda: self.data_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                _data_plan.acquire()
+                _data_plan.note_call()
+                barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
                 self._market_data_cache[symbol] = (now, None)
@@ -3038,8 +3049,16 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             except Exception:
                 return None
         try:
-            request = StockLatestQuoteRequest(symbol_or_symbols=[symbol])
-            response = client.get_stock_latest_quote(request)
+            request = StockLatestQuoteRequest(
+                symbol_or_symbols=[symbol], **_data_plan.quote_kwargs())
+            if _data_plan.is_basic():
+                response = _data_plan.call_limited_with_retry(
+                    lambda: client.get_stock_latest_quote(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                _data_plan.acquire()
+                _data_plan.note_call()
+                response = client.get_stock_latest_quote(request)
         except Exception as e:
             logging.debug(f"Latest quote unavailable for {symbol}: {e}")
             return None
@@ -3292,16 +3311,26 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         try:
             end_date = datetime.now()
             start_date = end_date - timedelta(hours=lookback_hours)
+            _plan_kwargs = _data_plan.bars_kwargs()
+            if _plan_kwargs:
+                end_date = _data_plan.clamp_end(end_date)
 
             # Get 1-hour timeframe bars
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Hour,
                 start=start_date,
-                end=end_date
+                end=end_date,
+                **_plan_kwargs
             )
-
-            barset = self.data_client.get_stock_bars(request)
+            if _data_plan.is_basic():
+                barset = _data_plan.call_limited_with_retry(
+                    lambda: self.data_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                _data_plan.acquire()
+                _data_plan.note_call()
+                barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
                 return None
@@ -10692,6 +10721,11 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
                     # Run analysis
                     ai_enabled = use_ai if use_ai is not None else self.ai.is_configured
                     result = self.run_analysis(max_symbols=max_symbols, max_trades=max_trades, use_ai=ai_enabled)
+                    try:
+                        logging.info(_data_plan.summary_line("cycle"))
+                        _data_plan.reset_counter()
+                    except Exception:
+                        pass
 
                     # Track performance
                     loop_end = datetime.now(timezone.utc)
