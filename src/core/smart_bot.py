@@ -2847,14 +2847,13 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
                 end=end_date,
                 **_plan_kwargs
             )
-            _data_plan.acquire()
-            _data_plan.note_call()
-
             if _data_plan.is_basic():
-                barset = _data_plan.call_with_retry(
+                barset = _data_plan.call_limited_with_retry(
                     lambda: self.data_client.get_stock_bars(request),
                     is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
             else:
+                _data_plan.acquire()
+                _data_plan.note_call()
                 barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
@@ -3052,13 +3051,13 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         try:
             request = StockLatestQuoteRequest(
                 symbol_or_symbols=[symbol], **_data_plan.quote_kwargs())
-            _data_plan.acquire()
-            _data_plan.note_call()
             if _data_plan.is_basic():
-                response = _data_plan.call_with_retry(
+                response = _data_plan.call_limited_with_retry(
                     lambda: client.get_stock_latest_quote(request),
                     is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
             else:
+                _data_plan.acquire()
+                _data_plan.note_call()
                 response = client.get_stock_latest_quote(request)
         except Exception as e:
             logging.debug(f"Latest quote unavailable for {symbol}: {e}")
@@ -3324,14 +3323,13 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
                 end=end_date,
                 **_plan_kwargs
             )
-            _data_plan.acquire()
-            _data_plan.note_call()
-
             if _data_plan.is_basic():
-                barset = _data_plan.call_with_retry(
+                barset = _data_plan.call_limited_with_retry(
                     lambda: self.data_client.get_stock_bars(request),
                     is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
             else:
+                _data_plan.acquire()
+                _data_plan.note_call()
                 barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
