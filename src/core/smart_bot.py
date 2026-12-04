@@ -2850,7 +2850,12 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             _data_plan.acquire()
             _data_plan.note_call()
 
-            barset = self.data_client.get_stock_bars(request)
+            if _data_plan.is_basic():
+                barset = _data_plan.call_with_retry(
+                    lambda: self.data_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
                 self._market_data_cache[symbol] = (now, None)
@@ -3049,7 +3054,12 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
                 symbol_or_symbols=[symbol], **_data_plan.quote_kwargs())
             _data_plan.acquire()
             _data_plan.note_call()
-            response = client.get_stock_latest_quote(request)
+            if _data_plan.is_basic():
+                response = _data_plan.call_with_retry(
+                    lambda: client.get_stock_latest_quote(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                response = client.get_stock_latest_quote(request)
         except Exception as e:
             logging.debug(f"Latest quote unavailable for {symbol}: {e}")
             return None
@@ -3317,7 +3327,12 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             _data_plan.acquire()
             _data_plan.note_call()
 
-            barset = self.data_client.get_stock_bars(request)
+            if _data_plan.is_basic():
+                barset = _data_plan.call_with_retry(
+                    lambda: self.data_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
                 return None
