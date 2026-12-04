@@ -44,7 +44,12 @@ def get_latest_quote(ticker: str) -> Optional[QuoteData]:
             symbol_or_symbols=[ticker], **_data_plan.quote_kwargs())
         _data_plan.acquire()
         _data_plan.note_call()
-        quote = bot.data_client.get_stock_latest_quote(request)
+        if _data_plan.is_basic():
+            quote = _data_plan.call_with_retry(
+                lambda: bot.data_client.get_stock_latest_quote(request),
+                is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+        else:
+            quote = bot.data_client.get_stock_latest_quote(request)
         
         if ticker in quote.data:
             q = quote.data[ticker]
@@ -122,7 +127,12 @@ def get_vwap(ticker: str) -> Optional[float]:
         )
         _data_plan.acquire()
         _data_plan.note_call()
-        bars = bot.data_client.get_stock_bars(request)
+        if _data_plan.is_basic():
+            bars = _data_plan.call_with_retry(
+                lambda: bot.data_client.get_stock_bars(request),
+                is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+        else:
+            bars = bot.data_client.get_stock_bars(request)
         
         if ticker not in bars.data or not bars.data[ticker]:
             return None

@@ -52,6 +52,12 @@ schedule. State: logs/state.json (gitignored).
 """
 from __future__ import annotations
 
+# Shared Alpaca data plan (free-tier guard). The canonical module is
+# src/data/alpaca_data_plan.py; this runner must work as a plain file, so
+# load a byte-identical copy that lives in experiments/ (tests assert the
+# copy stays identical).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import argparse
 import json
 import os
@@ -68,6 +74,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pandas as pd
 import requests
 
+import _alpaca_data_plan_swing as _data_plan
 import signals
 from rules import (RSI2, make_client_order_id, make_labels,
                    make_stop_replace_client_order_id,
@@ -182,12 +189,17 @@ class AlpacaPaper:
         different market window than the one the run decided on."""
         end = now
         start = pd.Timestamp(end) - pd.Timedelta(days=LOOKBACK_DAYS)
-        r = self.session.get(
-            f"{DATA_URL}/v2/stocks/{symbol}/bars",
-            params={"timeframe": "1Day", "start": start.isoformat(),
-                    "end": end.isoformat(), "limit": 1000,
-                    "adjustment": "split"},
-            headers=self._headers(), timeout=30)
+        _data_plan.acquire()
+        _data_plan.note_call()
+        r = _data_plan.call_with_retry(
+            lambda: self.session.get(
+                f"{DATA_URL}/v2/stocks/{symbol}/bars",
+                params=_data_plan.bars_params(
+                    {"timeframe": "1Day", "start": start.isoformat(),
+                     "end": end.isoformat(), "limit": 1000,
+                     "adjustment": "split"}),
+                headers=self._headers(), timeout=30),
+            is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
         if r.status_code != 200:
             return None
         rows = r.json().get("bars", [])
@@ -1535,6 +1547,7 @@ def run(args, clock=None):
         save_state(state)
     print(json.dumps(results, indent=2, default=str))
     print(f"mode: {'DRY-RUN (nothing sent, nothing persisted to state)' if api.dry_run else 'PAPER ORDERS SENT'}")
+    print(_data_plan.summary_line("swing-rsi2"))
 
 
 def main(argv=None):
@@ -1561,6 +1574,7 @@ def main(argv=None):
                    "strat_023/live_paper.db; fails loudly if missing)")
     args = p.parse_args(argv)
     run(args)
+    print(_data_plan.summary_line("swing-rsi2"))
 
 
 if __name__ == "__main__":

@@ -232,7 +232,14 @@ class MarketRegimeClassifier:
                     )
                     _data_plan.acquire()
                     _data_plan.note_call()
-                    barset = client.get_stock_bars(request)
+                    if _data_plan.is_basic():
+                        # Basic: bounded 429 backoff; final failure re-raises
+                        # into the existing except below, unchanged.
+                        barset = _data_plan.call_with_retry(
+                            lambda: client.get_stock_bars(request),
+                            is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+                    else:
+                        barset = client.get_stock_bars(request)
                     
                     if barset and self.regime_symbol in barset.data:
                         bars = barset.data[self.regime_symbol]

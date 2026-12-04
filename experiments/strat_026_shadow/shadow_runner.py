@@ -36,6 +36,11 @@ Storage (all gitignored):
 
 from __future__ import annotations
 
+# Shared Alpaca data plan (free-tier guard); byte-identical copy of
+# src/data/alpaca_data_plan.py kept in experiments/ for plain-file runs.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _alpaca_data_plan_swing as _data_plan
+
 import json
 import os
 import sys
@@ -333,8 +338,14 @@ def fetch_bars(symbol: str, key: str, sec: str, session=None) -> pd.DataFrame | 
                  "limit": 10000, "adjustment": "raw"}
             if token:
                 p["page_token"] = token
-            r = sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars", headers=headers,
-                         params=p, timeout=60)
+            p = _data_plan.bars_params(p)
+            _data_plan.acquire()
+            _data_plan.note_call()
+            # 429: bounded shared backoff (basic) / the 20 s pause (plus).
+            r = _data_plan.call_with_retry(
+                lambda: sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars",
+                                 headers=headers, params=p, timeout=60),
+                is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
             if r.status_code == 429:
                 time.sleep(20)
                 continue
@@ -426,6 +437,7 @@ def main() -> int:
     summary = run_once(bars, spy)
     print("shadow run complete (LOG-ONLY, no orders):", summary)
     print(f"events: {EVENTS_PATH}")
+    print(_data_plan.summary_line("strat026"))
     return 0
 
 

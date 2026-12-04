@@ -899,17 +899,20 @@ def main() -> int:
         symbols = sr.universe_symbols()
         print(f"fetching {len(symbols)} symbols from Alpaca paper data API")
         bars = {}
+        _paced = not sr._data_plan.is_basic()  # basic: the shared limiter paces
         for i, sym in enumerate(symbols):
             df = sr.fetch_bars(sym, key, sec)
             if df is not None:
                 bars[sym] = df
             if (i + 1) % 50 == 0:
                 print(f"  {i+1}/{len(symbols)} fetched")
-            time.sleep(0.35)
+            if _paced:
+                time.sleep(0.35)
     api = PaperAPI(*sr.load_paper_env())
     summary = run_once(DB_PATH, api, bars)
     print("live paper run complete:", summary)
     print(f"db: {DB_PATH}")
+    print(sr._data_plan.summary_line("strat023"))
     return 0
 
 

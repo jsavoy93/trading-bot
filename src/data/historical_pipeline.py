@@ -279,7 +279,12 @@ CREATE INDEX IF NOT EXISTS idx_data_sync_log_symbol ON data_sync_log(symbol, tim
             _data_plan.acquire()
             _data_plan.note_call()
             
-            barset = self.alpaca_client.get_stock_bars(request)
+            if _data_plan.is_basic():
+                barset = _data_plan.call_with_retry(
+                    lambda: self.alpaca_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                barset = self.alpaca_client.get_stock_bars(request)
             
             if not barset or symbol not in barset.data:
                 return None
@@ -365,7 +370,12 @@ CREATE INDEX IF NOT EXISTS idx_data_sync_log_symbol ON data_sync_log(symbol, tim
             _data_plan.acquire()
             _data_plan.note_call()
             
-            barset = self.alpaca_client.get_stock_bars(request)
+            if _data_plan.is_basic():
+                barset = _data_plan.call_with_retry(
+                    lambda: self.alpaca_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                barset = self.alpaca_client.get_stock_bars(request)
             
             if not barset or symbol not in barset.data:
                 return None
