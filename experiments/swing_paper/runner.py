@@ -52,11 +52,14 @@ schedule. State: logs/state.json (gitignored).
 """
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+
 # Shared Alpaca data plan (free-tier guard). The canonical module is
 # src/data/alpaca_data_plan.py; this runner must work as a plain file, so
 # load a byte-identical copy that lives in experiments/ (tests assert the
 # copy stays identical).
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
 
 import argparse
 import json

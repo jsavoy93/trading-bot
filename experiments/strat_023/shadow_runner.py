@@ -36,7 +36,10 @@ from __future__ import annotations
 
 # Shared Alpaca data plan (free-tier guard); byte-identical copy of
 # src/data/alpaca_data_plan.py kept in experiments/ for plain-file runs.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
 import _alpaca_data_plan_swing as _data_plan
 
 import os
