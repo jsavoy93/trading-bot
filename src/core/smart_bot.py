@@ -234,6 +234,7 @@ from core import settings_service
 from core import order_lifecycle
 from core import allocation_policy
 from core import market_calendar
+import data.alpaca_data_plan as _data_plan
 
 
 # ---------------------------------------------------------------------------
@@ -2835,13 +2836,19 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         try:
             end_date = datetime.now()
             start_date = end_date - timedelta(days=100)
+            _plan_kwargs = _data_plan.bars_kwargs()
+            if _plan_kwargs:
+                end_date = _data_plan.clamp_end(end_date)
 
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Day,
                 start=start_date,
-                end=end_date
+                end=end_date,
+                **_plan_kwargs
             )
+            _data_plan.acquire()
+            _data_plan.note_call()
 
             barset = self.data_client.get_stock_bars(request)
 
@@ -3038,7 +3045,10 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             except Exception:
                 return None
         try:
-            request = StockLatestQuoteRequest(symbol_or_symbols=[symbol])
+            request = StockLatestQuoteRequest(
+                symbol_or_symbols=[symbol], **_data_plan.quote_kwargs())
+            _data_plan.acquire()
+            _data_plan.note_call()
             response = client.get_stock_latest_quote(request)
         except Exception as e:
             logging.debug(f"Latest quote unavailable for {symbol}: {e}")
@@ -3292,14 +3302,20 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         try:
             end_date = datetime.now()
             start_date = end_date - timedelta(hours=lookback_hours)
+            _plan_kwargs = _data_plan.bars_kwargs()
+            if _plan_kwargs:
+                end_date = _data_plan.clamp_end(end_date)
 
             # Get 1-hour timeframe bars
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Hour,
                 start=start_date,
-                end=end_date
+                end=end_date,
+                **_plan_kwargs
             )
+            _data_plan.acquire()
+            _data_plan.note_call()
 
             barset = self.data_client.get_stock_bars(request)
 
@@ -8874,6 +8890,12 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
                 positions_analyzed = total_positions - positions_in_cooldown
                 print(f"📊 Position Analysis: {positions_analyzed} analyzed, {positions_in_cooldown} skipped (sell cooldown)")
         except:
+            pass
+
+        try:
+            logging.info(_data_plan.summary_line("cycle"))
+            _data_plan.reset_counter()
+        except Exception:
             pass
 
         # Store loop stats for continuous mode tracking

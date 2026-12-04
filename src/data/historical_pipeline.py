@@ -262,6 +262,13 @@ CREATE INDEX IF NOT EXISTS idx_data_sync_log_symbol ON data_sync_log(symbol, tim
             from alpaca.data import StockBarsRequest, TimeFrame
             from alpaca.data.enums import DataFeed
             
+            try:
+                from data import alpaca_data_plan as _data_plan
+            except ImportError:  # imported as src.data.* by some callers
+                from . import alpaca_data_plan as _data_plan
+            if _data_plan.is_basic():
+                # Basic: SIP history needs end >= ~15 min old (feed stays SIP).
+                end_date = _data_plan.clamp_end(end_date)
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Day,
@@ -269,6 +276,8 @@ CREATE INDEX IF NOT EXISTS idx_data_sync_log_symbol ON data_sync_log(symbol, tim
                 end=end_date,
                 feed=DataFeed.SIP  # Use SIP for adjusted data
             )
+            _data_plan.acquire()
+            _data_plan.note_call()
             
             barset = self.alpaca_client.get_stock_bars(request)
             
@@ -338,13 +347,23 @@ CREATE INDEX IF NOT EXISTS idx_data_sync_log_symbol ON data_sync_log(symbol, tim
         
         try:
             from alpaca.data import StockBarsRequest, TimeFrame
+            try:
+                from data import alpaca_data_plan as _data_plan
+            except ImportError:
+                from . import alpaca_data_plan as _data_plan
+            _plan_kwargs = _data_plan.bars_kwargs()
+            if _plan_kwargs:
+                end_date = _data_plan.clamp_end(end_date)
             
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Hour,
                 start=start_date,
-                end=end_date
+                end=end_date,
+                **_plan_kwargs
             )
+            _data_plan.acquire()
+            _data_plan.note_call()
             
             barset = self.alpaca_client.get_stock_bars(request)
             
