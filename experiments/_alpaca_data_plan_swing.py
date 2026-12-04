@@ -451,3 +451,91 @@ def call_with_retry(fn: Callable[[], Any],
             attempt += 1
             continue
         return result
+
+
+def call_limited_with_retry(fn: Callable[[], Any],
+                            is_rate_limited: Optional[Callable[[Any], bool]] = None,
+                            headers_of: Optional[Callable[[Any], Any]] = None,
+                            sleeper: Optional[Callable[[float], None]] = None,
+                            max_retries: int = 4,
+                            random_fn: Optional[Callable[[], float]] = None,
+                            acquire_fn: Optional[Callable[[], None]] = None,
+                            note_fn: Optional[Callable[[], None]] = None) -> Any:
+    """``call_with_retry`` where EVERY attempt is paced and counted.
+
+    Before each attempt (the first one and every retry) ``acquire_fn``
+    (default: this module's ``acquire``) is called once and then ``note_fn``
+    (default: ``note_call``). Callers must NOT count the call separately.
+    """
+    pace = acquire_fn if acquire_fn is not None else acquire
+    note = note_fn if note_fn is not None else note_call
+
+    def _fn() -> Any:
+        pace()
+        note()
+        return fn()
+
+    return call_with_retry(_fn, is_rate_limited=is_rate_limited,
+                           headers_of=headers_of, sleeper=sleeper,
+                           max_retries=max_retries, random_fn=random_fn)
+
+
+def chunked(symbols: Any, size: int = 100) -> List[List[str]]:
+    """Unique symbols (order preserved) split into lists of at most ``size``."""
+    seen: List[str] = []
+    have = set()
+    for sym in symbols:
+        if sym in have:
+            continue
+        have.add(sym)
+        seen.append(sym)
+    size = max(1, int(size))
+    return [seen[i:i + size] for i in range(0, len(seen), size)]
+
+
+def fetch_multi_bars(session_get: Callable[..., Any], url: str, headers: Any,
+                     symbols: Any, base_params: Dict[str, Any],
+                     chunk_size: int = 100, retry: bool = True,
+                     now: Optional[datetime] = None,
+                     is_rate_limited: Optional[Callable[[Any], bool]] = None,
+                     acquire_fn: Optional[Callable[[], None]] = None,
+                     note_fn: Optional[Callable[[], None]] = None,
+                     max_pages: int = 50) -> Dict[str, Any]:
+    """Basic-mode multi-symbol bars fetch (``GET /v2/stocks/bars``).
+
+    Returns ``{"bars": {SYMBOL: [row dicts in ascending t order]},
+    "errors": set_of_symbols_on_failed_chunks}``. ``session_get`` is called as
+    ``session_get(url, params=..., headers=..., timeout=30)``; ``url`` is the
+    *base* data URL (``/v2/stocks/bars`` is appended if missing).
+    A failed chunk (non-200 after retries) is reported in ``errors`` so the
+    caller can fall back to the per-symbol path; symbols are never dropped.
+    """
+    limit_of = is_rate_limited or (lambda resp: getattr(resp, "status_code", None) == 429)
+    endpoint = url if url.rstrip("/").endswith("/v2/stocks/bars") else url.rstrip("/") + "/v2/stocks/bars"
+    out: Dict[str, List[Any]] = {}
+    errors = set()
+    for chunk in chunked(symbols, chunk_size):
+        params = bars_params(dict(base_params), now=now)
+        params["symbols"] = ",".join(chunk)
+        params["limit"] = 10000
+        page = 0
+        failed = False
+        while True:
+            current = dict(params)
+            resp = call_limited_with_retry(
+                lambda p=current: session_get(endpoint, params=p, headers=headers, timeout=30),
+                is_rate_limited=limit_of, acquire_fn=acquire_fn, note_fn=note_fn)
+            if getattr(resp, "status_code", None) != 200:
+                failed = True
+                break
+            body = resp.json() or {}
+            for sym, rows in (body.get("bars") or {}).items():
+                out.setdefault(sym, []).extend(rows or [])
+            token = body.get("next_page_token")
+            page += 1
+            if not token or page >= max_pages:
+                break
+            params["page_token"] = token
+        if failed:
+            errors.update(chunk)
+    return {"bars": out, "errors": errors}

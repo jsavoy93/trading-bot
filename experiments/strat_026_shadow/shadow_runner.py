@@ -341,17 +341,25 @@ def fetch_bars(symbol: str, key: str, sec: str, session=None) -> pd.DataFrame | 
                  "limit": 10000, "adjustment": "raw"}
             if token:
                 p["page_token"] = token
-            p = _data_plan.bars_params(p)
-            _data_plan.acquire()
-            _data_plan.note_call()
-            # 429: bounded shared backoff (basic) / the 20 s pause (plus).
-            r = _data_plan.call_with_retry(
-                lambda: sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars",
-                                 headers=headers, params=p, timeout=60),
-                is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
-            if r.status_code == 429:
-                time.sleep(20)
-                continue
+            if _data_plan.is_basic():
+                # ALPACA-FREE-DATA-2a: paced+counted bounded retries; after
+                # exhaustion a 429 is a plain failure (no 20 s loop).
+                p = _data_plan.bars_params(p)
+                r = _data_plan.call_limited_with_retry(
+                    lambda: sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars",
+                                     headers=headers, params=p, timeout=60),
+                    is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
+            else:
+                _data_plan.acquire()
+                _data_plan.note_call()
+                # 429: bounded shared backoff
+                r = _data_plan.call_with_retry(
+                    lambda: sess.get(f"{ALPACA_DATA_URL}/v2/stocks/bars",
+                                     headers=headers, params=p, timeout=60),
+                    is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
+                if r.status_code == 429:
+                    time.sleep(20)
+                    continue
             if r.status_code != 200:
                 return None
             j = r.json()

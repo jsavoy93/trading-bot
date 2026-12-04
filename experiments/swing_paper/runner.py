@@ -185,6 +185,33 @@ class AlpacaPaper:
             return None
         return r.json()
 
+    def _prefetch_bars(self, symbols, now) -> None:
+        """Basic mode only: one batched `/v2/stocks/bars` per <=100 symbols,
+        with a per-symbol fallback for failed chunks. Plus mode never calls."""
+        start = pd.Timestamp(now) - pd.Timedelta(days=LOOKBACK_DAYS)
+        base = {"timeframe": "1Day", "start": start.isoformat(),
+                "end": pd.Timestamp(now).isoformat(), "limit": 1000,
+                "adjustment": "split"}
+        try:
+            res = _data_plan.fetch_multi_bars(
+                self.session.get, DATA_URL, self._headers(), list(symbols), base,
+                now=now)
+        except Exception as exc:  # fall back to per-symbol for everything
+            log_event({"type": "bars_batch_error", "error": repr(exc)})
+            return
+        self._prefetched_bars = dict(res.get("bars") or {})
+        failed = set(res.get("errors") or ())
+        failed |= set(symbols) - set(self._prefetched_bars)
+        for sym in sorted(failed):
+            try:
+                b = self.daily_bars(sym, now=now)
+            except Exception as exc:
+                log_event({"type": "bars_error", "symbol": sym,
+                           "error": repr(exc)})
+                continue
+            if b is not None:
+                self._prefetched_bars[sym] = b.to_dict("records")
+
     def daily_bars(self, symbol: str, now: datetime) -> pd.DataFrame | None:
         """Daily bars for `symbol`. `now` is the INJECTED clock (fix J):
         the request window must never be derived from a hidden real-clock
@@ -192,17 +219,29 @@ class AlpacaPaper:
         different market window than the one the run decided on."""
         end = now
         start = pd.Timestamp(end) - pd.Timedelta(days=LOOKBACK_DAYS)
-        _data_plan.acquire()
-        _data_plan.note_call()
-        r = _data_plan.call_with_retry(
-            lambda: self.session.get(
-                f"{DATA_URL}/v2/stocks/{symbol}/bars",
-                params=_data_plan.bars_params(
-                    {"timeframe": "1Day", "start": start.isoformat(),
-                     "end": end.isoformat(), "limit": 1000,
-                     "adjustment": "split"}),
-                headers=self._headers(), timeout=30),
-            is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
+        pre = getattr(self, "_prefetched_bars", {})
+        if symbol in pre:
+            rows = pre[symbol]
+            if not rows:
+                return None
+            return pd.DataFrame(rows)
+        base = {"timeframe": "1Day", "start": start.isoformat(),
+                "end": end.isoformat(), "limit": 1000, "adjustment": "split"}
+        url = f"{DATA_URL}/v2/stocks/{symbol}/bars"
+        if _data_plan.is_basic():
+            # ALPACA-FREE-DATA-2a: paced+counted bounded retries; no
+            # unbounded 429 loop. Plus mode below is byte-identical to main.
+            r = _data_plan.call_limited_with_retry(
+                lambda: self.session.get(url, params=_data_plan.bars_params(base),
+                                         headers=self._headers(), timeout=30),
+                is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
+        else:
+            _data_plan.acquire()
+            _data_plan.note_call()
+            r = _data_plan.call_with_retry(
+                lambda: self.session.get(url, params=base,
+                                         headers=self._headers(), timeout=30),
+                is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
         if r.status_code != 200:
             return None
         rows = r.json().get("bars", [])
@@ -1508,7 +1547,11 @@ def run(args, clock=None):
     ymd = ymd_today(now)
 
     bars = {}
-    for sym in set(args.symbols) | {t["symbol"] for t in state["open"].values()} | {"SPY"}:
+    universal = set(args.symbols) | {t["symbol"] for t in state["open"].values()} | {"SPY"}
+    universe = sorted(universal) if _data_plan.is_basic() else universal
+    if _data_plan.is_basic():
+        _prefetch_bars(api, universal, now)
+    for sym in universe:
         try:
             b = api.daily_bars(sym, now=now)
             if b is not None:
@@ -1550,7 +1593,6 @@ def run(args, clock=None):
         save_state(state)
     print(json.dumps(results, indent=2, default=str))
     print(f"mode: {'DRY-RUN (nothing sent, nothing persisted to state)' if api.dry_run else 'PAPER ORDERS SENT'}")
-    print(_data_plan.summary_line("swing-rsi2"))
 
 
 def main(argv=None):
