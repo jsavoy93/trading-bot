@@ -118,6 +118,24 @@ NEWS_API_KEY=your_newsapi_key
 POLYGON_API_KEY=your_polygon_key  # Optional
 ```
 
+### Alpaca data plan (`ALPACA_DATA_PLAN`)
+- `ALPACA_DATA_PLAN=plus|basic` — **unset = `plus` = unchanged** behaviour
+  (today's requests, no feed param, no clamp). Any other value fails loudly
+  at startup.
+- `ALPACA_DATA_MAX_CALLS_PER_MIN` — per-process limiter cap; basic default
+  **180** (Basic plan allows 200/min in total across processes).
+- `basic` mode: historical bars are requested with `feed=sip` and `end`
+  clamped to **now - 16 min**, latest quotes use `delayed_sip`, every data
+  call goes through the per-process limiter with bounded 429 retries, and
+  daily/hourly bars are batched per cycle (chunked, fail-closed per chunk
+  with per-symbol fallback). Gap-fade is untouched.
+- Read-only comparison of plus vs basic history for a few symbols:
+  ```bash
+  python scripts/compare_data_plans.py --symbols AAPL,MSFT,SPY --days 60 --timeframe 1Day
+  ```
+  It only issues market-data GETs (no trading client, no DB writes); missing
+  credentials exit 2. On a real-time SIP key both sides can be identical.
+
 ### Trading Parameters
 Edit `src/core/smart_bot.py` to customize:
 - Trade amount per position

@@ -304,6 +304,21 @@ short; link files, not paragraphs.
   come back; `tests/test_gapfade_snapshots_v2.py` guards it (fixture
   `tests/fixtures/alpaca_v2_snapshots_iex.json`).
 
+## Alpaca data plan (ALPACA-FREE-DATA)
+- `src/data/alpaca_data_plan.py` — single switch `ALPACA_DATA_PLAN`
+  (`plus` default / `basic`; invalid fails loudly), `bars_params` /
+  `bars_kwargs` (`feed=sip`, 16-min `end` clamp in basic), `quote_kwargs`
+  (`delayed_sip`), per-process `RateLimiter` (`ALPACA_DATA_MAX_CALLS_PER_MIN`,
+  basic default 180), `call_limited_with_retry` (bounded 429 retries),
+  `fetch_multi_bars` (chunked paged multi-symbol bars, fail-closed per chunk).
+- `experiments/_alpaca_data_plan_swing.py` — identical copy for the swing
+  runner (keep byte-identical: `cmp` both files).
+- `src/data/alpaca_sdk_prefetch.py` — per-cycle daily/hourly bar prefetch
+  (basic only; chunked, fail-closed per chunk, per-symbol fallback).
+- `scripts/compare_data_plans.py` — read-only plus-vs-basic history diff
+  (market-data GETs only; tests `tests/test_compare_data_plans.py`).
+- Gotcha: `src/data/` is `.gitignore`d — new modules need `git add -f`.
+
 ## External (read-only for this bot)
 - C4 runner: /root/strat-swing (DB
   experiments/strat_023/live_paper.db, labels `sl_short-*`).
