@@ -58,8 +58,11 @@ def load_credentials(env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
     return key, secret
 
 
+_DOTENV_ALLOW = ("ALPACA_API_KEY", "ALPACA_API_SECRET")
+
+
 def load_dotenv(path: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> None:
-    """Quietly fill missing ALPACA_* vars from a local .env (values not logged)."""
+    """Fill ONLY missing ALPACA_API_KEY/ALPACA_API_SECRET from local .env (values not logged)."""
     src = os.environ if env is None else env
     env_path = path or os.path.join(_ROOT, ".env")
     try:
@@ -71,7 +74,7 @@ def load_dotenv(path: Optional[str] = None, env: Optional[Dict[str, str]] = None
                 k, _, v = line.partition("=")
                 k = k.strip()
                 v = v.strip().strip('"').strip("'")
-                if k.startswith("ALPACA_") and k not in src:
+                if k in _DOTENV_ALLOW and k not in src:
                     src[k] = v
     except OSError:
         pass
@@ -87,7 +90,7 @@ def _fetch_pages(get, key: str, secret: str, params: Dict[str, Any],
         p = dict(params)
         p["limit"] = 10000
         if token:
-            p["next_page_token"] = token
+            p["page_token"] = token
         resp = get(DATA_URL, params=p, headers=headers, timeout=30)
         if getattr(resp, "status_code", None) != 200:
             raise RuntimeError(f"bars request failed: HTTP {getattr(resp, 'status_code', '?')}")
@@ -105,8 +108,9 @@ def fetch_plus(get, key: str, secret: str, symbols: List[str], params: Dict[str,
     """Plus style: one direct multi-symbol request per page, params untouched."""
     base = dict(params)
     base["symbols"] = ",".join(symbols)
-    # bars_params in plus mode returns the dict untouched (no limiting, no clamp).
-    return _fetch_pages(get, key, secret, alpaca_data_plan.bars_params(base), now)
+    # Plus side is forced to Plus: params untouched, no feed, no end clamp,
+    # regardless of ALPACA_DATA_PLAN in the process env / .env.
+    return _fetch_pages(get, key, secret, base, now)
 
 
 def fetch_basic(get, key: str, secret: str, symbols: List[str], params: Dict[str, Any],

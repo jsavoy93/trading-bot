@@ -62,6 +62,18 @@ def test_diff_symbol_empty_side():
     assert d["latest_differs"] is False
 
 
+# ---------------- load_dotenv allow-list ----------------
+
+def test_load_dotenv_only_fills_key_and_secret(tmp_path):
+    p = tmp_path / ".env"
+    p.write_text("ALPACA_API_KEY=k\nALPACA_API_SECRET=s\nALPACA_DATA_PLAN=basic\n",
+                 encoding="utf-8")
+    env = {}
+    cmp_mod.load_dotenv(str(p), env)
+    assert env == {"ALPACA_API_KEY": "k", "ALPACA_API_SECRET": "s"}
+    assert "ALPACA_DATA_PLAN" not in env
+
+
 # ---------------- pagination ----------------
 
 def test_pagination_follows_next_page_token():
@@ -69,15 +81,17 @@ def test_pagination_follows_next_page_token():
 
     def fake_get(url, params=None, headers=None, timeout=None):
         calls.append(dict(params))
-        if "next_page_token" not in params:
+        if "page_token" not in params:
             return FakeResp({"bars": {"AAPL": [bar("2026-12-01T00:00:00Z", 1, 10)]},
                              "next_page_token": "tok2"})
         return FakeResp({"bars": {"AAPL": [bar("2026-12-02T00:00:00Z", 2, 20)]}})
 
     rows = cmp_mod._fetch_pages(fake_get, "k", "s",
                                 {"symbols": "AAPL", "timeframe": "1Day"}, None)
-    assert len(calls) == 2 and calls[1]["next_page_token"] == "tok2"
+    assert len(calls) == 2 and calls[1]["page_token"] == "tok2"
     assert len(rows["AAPL"]) == 2
+    ids = [r.get("t") for r in rows["AAPL"]]
+    assert len(ids) == len(set(ids)), f"duplicate rows: {ids}"
 
 
 def test_fetch_plus_untouched_params_no_feed(monkeypatch):
@@ -87,7 +101,7 @@ def test_fetch_plus_untouched_params_no_feed(monkeypatch):
         seen.append(dict(params))
         return FakeResp({"bars": {"AAPL": [bar("2026-12-01T00:00:00Z", 1, 10)]}})
 
-    monkeypatch.delenv("ALPACA_DATA_PLAN", raising=False)
+    monkeypatch.setenv("ALPACA_DATA_PLAN", "basic")
     cmp_mod.fetch_plus(fake_get, "k", "s", ["AAPL"],
                        {"symbols": "AAPL", "end": "2026-12-07T00:00:00Z"}, None)
     assert "feed" not in seen[0]
@@ -161,7 +175,13 @@ def test_main_prints_report_to_stdout(monkeypatch, capsys):
 
 
 def test_no_trading_client_imported():
-    assert "alpaca.trading" not in sys.modules
+    import subprocess
+    subprocess.run([sys.executable, "-c",
+                    "import sys; sys.path[:0]=['src','.']; "
+                    "import scripts.compare_data_plans; "
+                    "assert 'alpaca.trading' not in sys.modules and "
+                    "'core.smart_bot' not in sys.modules"],
+                   cwd=ROOT, env={**os.environ, "PYTHONPATH": "src:."}, check=True)
     src = open(os.path.join(ROOT, "scripts", "compare_data_plans.py"),
                encoding="utf-8").read()
     assert "alpaca.trading" not in src
