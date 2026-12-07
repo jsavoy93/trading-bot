@@ -56,7 +56,10 @@ class FakeDataClient:
         self.calls.append(syms)
         if self.fail_first and len(self.calls) <= self.fail_first:
             raise _429("slow down")
-        if any(s in self.fail_symbols for s in syms):
+        # fail_symbols models a failing (chunked) request: any chunk whose
+        # batch contains one of those symbols fails, like the SDK does.
+        if self.fail_symbols and len(syms) > 1 and any(
+                s in self.fail_symbols for s in syms):
             raise RuntimeError("boom")
         tf = str(getattr(request, "timeframe", ""))
         src = self.hourly if "hour" in tf.lower() else self.daily
