@@ -156,9 +156,11 @@ def test_basic_failed_chunk_falls_back(monkeypatch):
     assert bot.get_market_data("S05") is not None
     assert len(fake.calls) == 1
     fake.calls.clear()
+    # S07 was in the failed chunk, so it is absent from the prefetch store
+    # and correctly falls back to one request per consumer.
     assert bot.get_market_data("S07") is not None
     assert bot.get_hourly_market_data("S07", 120) is not None
-    assert fake.calls == []
+    assert len(fake.calls) == 2
 
 
 def test_plus_mode_unchanged(monkeypatch):
