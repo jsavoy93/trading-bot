@@ -95,6 +95,8 @@ def clamp_end(end: Any, now: Optional[datetime] = None) -> Any:
             return end
     except (TypeError, ValueError):
         pass
+    # CLAMP_MINUTES / timedelta are resolved as module globals at call time so a
+    # caller-supplied ``now`` is never dropped (tests patch these).
     cutoff = _now(now) - timedelta(minutes=CLAMP_MINUTES)
     if isinstance(end, str):
         try:

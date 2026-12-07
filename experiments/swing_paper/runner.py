@@ -233,7 +233,7 @@ class AlpacaPaper:
             # ALPACA-FREE-DATA-2a: paced+counted bounded retries; no
             # unbounded 429 loop. Plus mode below is byte-identical to main.
             r = _data_plan.call_limited_with_retry(
-                lambda: self.session.get(url, params=_data_plan.bars_params(base),
+                lambda: self.session.get(url, params=_data_plan.bars_params(base, now=end),
                                          headers=self._headers(), timeout=30),
                 is_rate_limited=lambda resp: getattr(resp, "status_code", None) == 429)
         else:
