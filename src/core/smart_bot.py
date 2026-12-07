@@ -650,6 +650,10 @@ def _format_hold_log_line(symbol, analysis):
 class SmartTradingBot:
     def __init__(self):
         """Initialize the smart trading bot"""
+        # ALPACA-DATA-PLAN: a typo'd plan must fail loudly at startup,
+        # outside any try/except, before any client is built.
+        _data_plan.resolve_plan()
+
         # BOT-002 paper-only fail-closed guard (must run BEFORE
         # TradingClient construction). Raises RuntimeError on any
         # ambiguity or live-mode indicator; the systemd unit will
@@ -11069,6 +11073,13 @@ def main():
     """Main bot execution with option for continuous mode"""
     import sys
     import argparse
+
+    try:
+        _data_plan.resolve_plan()
+    except _data_plan.AlpacaDataPlanError as _plan_err:
+        print(f"FATAL: {_plan_err}", file=sys.stderr)
+        logging.critical(f"FATAL: {_plan_err}")
+        sys.exit(2)
 
     try:
         # Parse command line arguments
