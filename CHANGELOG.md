@@ -2,6 +2,18 @@
 
 All notable changes to the Advanced Trading Bot project will be documented in this file.
 
+## [Unreleased]
+
+### 🆓 Alpaca free-plan data support (`ALPACA_DATA_PLAN`)
+- `ALPACA_DATA_PLAN=plus|basic` (unset = plus = unchanged; invalid fails at
+  startup). Basic mode: `feed=sip` history, 16-min `end` clamp, `delayed_sip`
+  quotes, per-process limiter (`ALPACA_DATA_MAX_CALLS_PER_MIN`, basic default
+  180), bounded 429 retries at all main-bot data sites, per-cycle bar prefetch
+  batching (fail-closed per chunk with per-symbol fallback), and the swing
+  bot's injected clock passed into the clamp. Gap-fade untouched.
+- New read-only tool `scripts/compare_data_plans.py` (plus vs basic history).
+- README + MAP updated. Paper only; nothing deployed.
+
 ## [2.1.0] - 2025-11-20
 
 ### 🤖 AI Agent Integration

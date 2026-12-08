@@ -39,8 +39,17 @@ def get_latest_quote(ticker: str) -> Optional[QuoteData]:
         from src.core.smart_bot import SmartTradingBot
         
         bot = SmartTradingBot()
-        request = StockLatestQuoteRequest(symbol_or_symbols=[ticker])
-        quote = bot.data_client.get_stock_latest_quote(request)
+        import data.alpaca_data_plan as _data_plan
+        request = StockLatestQuoteRequest(
+            symbol_or_symbols=[ticker], **_data_plan.quote_kwargs())
+        if _data_plan.is_basic():
+            quote = _data_plan.call_limited_with_retry(
+                lambda: bot.data_client.get_stock_latest_quote(request),
+                is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+        else:
+            _data_plan.acquire()
+            _data_plan.note_call()
+            quote = bot.data_client.get_stock_latest_quote(request)
         
         if ticker in quote.data:
             q = quote.data[ticker]
@@ -104,13 +113,26 @@ def get_vwap(ticker: str) -> Optional[float]:
         bot = SmartTradingBot()
         
         # Get today's intraday data
+        import data.alpaca_data_plan as _data_plan
+        _plan_end = datetime.now()
+        _plan_kwargs = _data_plan.bars_kwargs()
+        if _plan_kwargs:
+            _plan_end = _data_plan.clamp_end(_plan_end)
         request = StockBarsRequest(
             symbol_or_symbols=[ticker],
             timeframe=TimeFrame.Minute,
             start=datetime.now() - timedelta(hours=5),
-            end=datetime.now()
+            end=_plan_end,
+            **_plan_kwargs
         )
-        bars = bot.data_client.get_stock_bars(request)
+        if _data_plan.is_basic():
+            bars = _data_plan.call_limited_with_retry(
+                lambda: bot.data_client.get_stock_bars(request),
+                is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+        else:
+            _data_plan.acquire()
+            _data_plan.note_call()
+            bars = bot.data_client.get_stock_bars(request)
         
         if ticker not in bars.data or not bars.data[ticker]:
             return None

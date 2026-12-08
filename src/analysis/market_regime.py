@@ -218,13 +218,26 @@ class MarketRegimeClassifier:
                             os.getenv('APCA_API_SECRET_KEY')
                         )
                     
+                    import data.alpaca_data_plan as _data_plan
+                    _plan_end = datetime.now()
+                    _plan_kwargs = _data_plan.bars_kwargs()
+                    if _plan_kwargs:
+                        _plan_end = _data_plan.clamp_end(_plan_end)
                     request = StockBarsRequest(
                         symbol_or_symbols=[self.regime_symbol],
                         timeframe=TimeFrame.Day,
                         start=datetime.now() - timedelta(days=60),
-                        end=datetime.now()
+                        end=_plan_end,
+                        **_plan_kwargs
                     )
-                    barset = client.get_stock_bars(request)
+                    if _data_plan.is_basic():
+                        barset = _data_plan.call_limited_with_retry(
+                            lambda: client.get_stock_bars(request),
+                            is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+                    else:
+                        _data_plan.acquire()
+                        _data_plan.note_call()
+                        barset = client.get_stock_bars(request)
                     
                     if barset and self.regime_symbol in barset.data:
                         bars = barset.data[self.regime_symbol]

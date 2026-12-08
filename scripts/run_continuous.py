@@ -67,9 +67,16 @@ def _acquire_single_instance_lock() -> None:
 _acquire_single_instance_lock()
 
 from core.smart_bot import SmartTradingBot
+import data.alpaca_data_plan as _data_plan
 
 def main():
     """Run bot in continuous mode with custom parameters"""
+    try:
+        _data_plan.resolve_plan()
+    except _data_plan.AlpacaDataPlanError as _plan_err:
+        print(f"FATAL: {_plan_err}", file=sys.stderr)
+        sys.exit(2)
+
     try:
         bot = SmartTradingBot()
 

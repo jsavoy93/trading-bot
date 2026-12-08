@@ -8,6 +8,7 @@ import shutil
 import importlib
 import time
 import math
+import types
 import logging
 import random
 import asyncio
@@ -234,6 +235,7 @@ from core import settings_service
 from core import order_lifecycle
 from core import allocation_policy
 from core import market_calendar
+import data.alpaca_data_plan as _data_plan
 
 
 # ---------------------------------------------------------------------------
@@ -649,6 +651,10 @@ def _format_hold_log_line(symbol, analysis):
 class SmartTradingBot:
     def __init__(self):
         """Initialize the smart trading bot"""
+        # ALPACA-DATA-PLAN: a typo'd plan must fail loudly at startup,
+        # outside any try/except, before any client is built.
+        _data_plan.resolve_plan()
+
         # BOT-002 paper-only fail-closed guard (must run BEFORE
         # TradingClient construction). Raises RuntimeError on any
         # ambiguity or live-mode indicator; the systemd unit will
@@ -824,6 +830,11 @@ class SmartTradingBot:
         # Market Data Request Deduplication - cache API calls within a cycle
         self._market_data_cache = {}  # symbol -> (timestamp, DataFrame)
         self._market_data_cache_ttl = 30  # Cache valid for 30 seconds
+        # ALPACA-DATA-PLAN basic mode: per-cycle prefetched bars
+        # symbol -> (monotonic_ts, [bar, ...]); 120 s expiry.
+        self._prefetched_daily = {}
+        self._prefetched_hourly = {}
+        self._prefetch_ttl = 120.0
         self._cycle_start_time = None  # Track cycle start for cache invalidation
         self._analysis_queue = []  # Queue of symbols to analyze in sequence
         self._analyzed_today = {}  # Track analyzed symbols with timestamps {symbol: datetime}
@@ -2835,15 +2846,28 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         try:
             end_date = datetime.now()
             start_date = end_date - timedelta(days=100)
+            _plan_kwargs = _data_plan.bars_kwargs()
+            if _plan_kwargs:
+                end_date = _data_plan.clamp_end(end_date)
 
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Day,
                 start=start_date,
-                end=end_date
+                end=end_date,
+                **_plan_kwargs
             )
-
-            barset = self.data_client.get_stock_bars(request)
+            _pf = self._prefetched_lookup(getattr(self, "_prefetched_daily", None), symbol)
+            if _pf is not None:
+                barset = types.SimpleNamespace(data={symbol: _pf})
+            elif _data_plan.is_basic():
+                barset = _data_plan.call_limited_with_retry(
+                    lambda: self.data_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                _data_plan.acquire()
+                _data_plan.note_call()
+                barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
                 self._market_data_cache[symbol] = (now, None)
@@ -3038,8 +3062,16 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
             except Exception:
                 return None
         try:
-            request = StockLatestQuoteRequest(symbol_or_symbols=[symbol])
-            response = client.get_stock_latest_quote(request)
+            request = StockLatestQuoteRequest(
+                symbol_or_symbols=[symbol], **_data_plan.quote_kwargs())
+            if _data_plan.is_basic():
+                response = _data_plan.call_limited_with_retry(
+                    lambda: client.get_stock_latest_quote(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                _data_plan.acquire()
+                _data_plan.note_call()
+                response = client.get_stock_latest_quote(request)
         except Exception as e:
             logging.debug(f"Latest quote unavailable for {symbol}: {e}")
             return None
@@ -3292,16 +3324,31 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         try:
             end_date = datetime.now()
             start_date = end_date - timedelta(hours=lookback_hours)
+            _plan_kwargs = _data_plan.bars_kwargs()
+            if _plan_kwargs:
+                end_date = _data_plan.clamp_end(end_date)
 
             # Get 1-hour timeframe bars
             request = StockBarsRequest(
                 symbol_or_symbols=[symbol],
                 timeframe=TimeFrame.Hour,
                 start=start_date,
-                end=end_date
+                end=end_date,
+                **_plan_kwargs
             )
-
-            barset = self.data_client.get_stock_bars(request)
+            _pf = (self._prefetched_lookup(
+                getattr(self, "_prefetched_hourly", None), symbol)
+                if lookback_hours == 120 else None)
+            if _pf is not None:
+                barset = types.SimpleNamespace(data={symbol: _pf})
+            elif _data_plan.is_basic():
+                barset = _data_plan.call_limited_with_retry(
+                    lambda: self.data_client.get_stock_bars(request),
+                    is_rate_limited=lambda exc: getattr(exc, "status_code", None) == 429)
+            else:
+                _data_plan.acquire()
+                _data_plan.note_call()
+                barset = self.data_client.get_stock_bars(request)
 
             if not barset or symbol not in barset.data:
                 return None
@@ -7603,6 +7650,73 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
         for sym in completed_symbols:
             self._pending_entry_tranches.pop(sym, None)
 
+    def _prefetched_lookup(self, store, symbol: str):
+        """Fresh prefetched bar list for ``symbol`` (basic mode only), else None.
+
+        Entries are read, never deleted; failed-chunk symbols are absent.
+        """
+        if not store:
+            return None
+        if not _data_plan.is_basic():
+            return None
+        hit = store.get(symbol)
+        if hit is None:
+            return None
+        ts, bars = hit
+        if (time.monotonic() - ts) >= self._prefetch_ttl:
+            return None
+        return bars
+
+    def _prefetch_cycle_bars(self, symbols) -> None:
+        """ALPACA-DATA-PLAN basic mode: daily + hourly bars for the cycle.
+
+        One multi-symbol request per chunk of <=100 symbols (daily and
+        hourly, 120 h lookback). Plus mode: returns immediately, zero
+        requests. Any failure only logs at debug.
+        """
+        if not _data_plan.is_basic():
+            return
+        try:
+            self._prefetched_daily = {}
+            self._prefetched_hourly = {}
+            syms = []
+            for sym in list(symbols or []) + ["SPY"]:
+                if sym not in syms:
+                    syms.append(sym)
+            if not syms:
+                return
+            from data import alpaca_sdk_prefetch as _pf
+            end_date = datetime.now()
+            start_daily = end_date - timedelta(days=100)
+            end_daily = _data_plan.clamp_end(end_date)
+            kwargs = _data_plan.bars_kwargs()
+            start_hourly = end_date - timedelta(hours=120)
+
+            daily = _pf.prefetch_bars_sdk(
+                self.data_client.get_stock_bars,
+                lambda chunk, sd=start_daily, ed=end_daily, kw=kwargs: StockBarsRequest(
+                    symbol_or_symbols=list(chunk),
+                    timeframe=TimeFrame.Day,
+                    start=sd, end=ed, **kw),
+                syms)
+            hourly = _pf.prefetch_bars_sdk(
+                self.data_client.get_stock_bars,
+                lambda chunk, sd=start_hourly, ed=end_daily, kw=kwargs: StockBarsRequest(
+                    symbol_or_symbols=list(chunk),
+                    timeframe=TimeFrame.Hour,
+                    start=sd, end=ed, **kw),
+                syms)
+            now_m = time.monotonic()
+            for store, res in ((self._prefetched_daily, daily),
+                               (self._prefetched_hourly, hourly)):
+                for sym, rows in (res.get("bars") or {}).items():
+                    store[sym] = (now_m, rows)
+            logging.debug(
+                f"prefetch: {len(syms)} syms daily_err={len(daily.get('errors') or ())}"
+                f" hourly_err={len(hourly.get('errors') or ())}")
+        except Exception as exc:
+            logging.debug(f"prefetch cycle failed: {exc}")
+
     def run_analysis(self, max_symbols: int = 50, max_trades: int = 3, use_ai: bool = False):
         """Run trading analysis with optional AI enhancement"""
         # Clear market data cache for fresh analysis cycle
@@ -7955,6 +8069,9 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
 
             except Exception as e:
                 logging.warning(f"⚠️  AI market summary failed: {e}")
+
+        # ALPACA-DATA-PLAN basic mode: one batched prefetch per cycle.
+        self._prefetch_cycle_bars(symbols)
 
         for i, symbol in enumerate(symbols, 1):
             try:
@@ -10692,6 +10809,11 @@ CREATE POLICY "Allow all operations" ON trades FOR ALL USING (true);""")
                     # Run analysis
                     ai_enabled = use_ai if use_ai is not None else self.ai.is_configured
                     result = self.run_analysis(max_symbols=max_symbols, max_trades=max_trades, use_ai=ai_enabled)
+                    try:
+                        logging.info(_data_plan.summary_line("cycle"))
+                        _data_plan.reset_counter()
+                    except Exception:
+                        pass
 
                     # Track performance
                     loop_end = datetime.now(timezone.utc)
@@ -11035,6 +11157,13 @@ def main():
     """Main bot execution with option for continuous mode"""
     import sys
     import argparse
+
+    try:
+        _data_plan.resolve_plan()
+    except _data_plan.AlpacaDataPlanError as _plan_err:
+        print(f"FATAL: {_plan_err}", file=sys.stderr)
+        logging.critical(f"FATAL: {_plan_err}")
+        sys.exit(2)
 
     try:
         # Parse command line arguments
