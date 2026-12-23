@@ -20,10 +20,12 @@ Order tags (``client_order_id``): long leg ``x226-<pair_id>-L``, short leg
 ``x226-<pair_id>-FLAT-S`` (the SUFFIX names the leg being flattened).
 
 Paired execution: :func:`execute_pair` submits both legs, polls them to a
-bounded deadline and, when exactly one leg is filled (fully or partially) and
-the other failed/rejected/cancelled/timed out, immediately flattens the filled
-remainder with an opposite-side/day-market order tagged
-``x226-<pair_id>-FLAT-...`` so net cash does not drift.
+bounded deadline and, when exactly one leg exists at the broker (filled or
+partially filled, or created and still open such as ``new``/``pending_new``)
+and the other failed/rejected/cancelled/timed out, immediately flattens the
+created leg with an opposite-side/day-market order tagged
+``x226-<pair_id>-FLAT-...`` so net cash does not drift. A leg whose order was
+never created at Alpaca is never selected.
 
 Market data feed: the data feed is explicitly configurable (``feed=`` or env
 ``X226_DATA_FEED``) with ``sip`` as the intended default. Availability of SIP
@@ -586,26 +588,40 @@ def _handle_timeout(client, pair_id, specs, orders, requested, sleep_fn):
                                reason="timeout_no_fill")
 
 
+# Statuses that mean the order exists at Alpaca but is dead and unfilled:
+# nothing to flatten for that leg. Anything else (new, pending_new, accepted,
+# partially_filled, filled, ...) is a created-and-open order. This is a
+# deny-list on purpose: a narrow whitelist drops statuses Alpaca returns right
+# after submit ("new" / "pending_new") and flattens the wrong stock.
+TERMINAL_UNFILLED_STATUSES = frozenset({"rejected", "canceled", "cancelled",
+                                        "expired", "suspended"})
+
+
 def _leg_has_order(orders: dict, leg: str) -> bool:
-    """True when the leg has an order that reached the broker (accepted or filled)."""
+    """True when the leg has a created order that is still open or filled.
+
+    An order that exists at Alpaca counts unless its status is
+    terminal-unfilled (rejected / canceled / expired / suspended); a leg whose
+    order was never created (``None``) never counts.
+    """
     o = orders.get(leg)
     if not o:
         return False
     if _filled_qty(o) > 0:
         return True
-    return str(o.get("status", "")).lower() in ("accepted", "filled",
-                                                "partially_filled")
+    return str(o.get("status", "")).lower() not in TERMINAL_UNFILLED_STATUSES
 
 
 def _flatten_lone_leg(client, pair_id, specs, orders, requested, why, detail,
                       sleep_fn, force_leg: Optional[str] = None):
     """Flatten the leg of a pair that actually has a live/filled order.
 
-    The leg is chosen by which side really exists at the broker -- filled or
-    merely accepted -- never by filled_qty alone. A long leg that was accepted
-    with filled_qty 0 right after submit must win over a short leg that was
-    never created (submit_error path), otherwise the flatten order would be
-    sent for the wrong symbol/side and leave a one-sided leg open.
+    The leg is chosen by which side really exists at the broker -- filled, or
+    created and not terminal-unfilled (new / pending_new / accepted / ...) --
+    never by filled_qty alone. A long leg that was just created with
+    filled_qty 0 and status "new" right after submit must win over a short leg
+    that was never created (submit_error path), otherwise the flatten order
+    would be sent for the wrong symbol/side and leave a one-sided leg open.
     """
     leg = force_leg
     if leg is None:
