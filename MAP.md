@@ -303,6 +303,16 @@ short; link files, not paragraphs.
   body). The beta `/v1beta1/stocks/snapshots` endpoint 404s and must not
   come back; `tests/test_gapfade_snapshots_v2.py` guards it (fixture
   `tests/fixtures/alpaca_v2_snapshots_iex.json`).
+- `experiments/xdata226_paper/` — XDATA-226 (tight_decay): PAPER-only
+  S&P 400 -3..-4% gap long paired with an S&P 500/400 same-SIC4 gap-up
+  short; `strategy.py` (pure frozen logic: gap window (-0.04, -0.03],
+  entry filters, short-peer selection, `spread_atr20`, decay exits,
+  15-day cap), `sizing.py` (whole-share equal-dollar legs, `LEG_PCT`
+  0.05, `MAX_OPEN_PAIRS` 6), `state.py` (JSON pair store, atomic writes,
+  corrupt files quarantined, `DEFAULT_STATE_DIR`
+  /root/trading-data/xdata226-paper); tests:
+  `python -m pytest experiments/xdata226_paper/tests -q`. Built in 3 parts;
+  part 1 = strategy core + sizing + state.
 
 ## Alpaca data plan (ALPACA-FREE-DATA)
 - `src/data/alpaca_data_plan.py` — single switch `ALPACA_DATA_PLAN`
