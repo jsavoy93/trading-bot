@@ -398,25 +398,24 @@ def test_execute_pair_both_dead_is_both_failed_without_flatten():
     assert len(broker.submitted) == 2
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "MODULE BUG (alpaca_client._flatten_lone_leg, line ~593): the leg to "
-    "flatten is chosen only from filled_qty (L > S ? L : S, default S). A "
-    "long leg that was ACCEPTED but has filled_qty 0 (normal right after "
-    "submit) loses to the short leg that was never created, so the flatten "
-    "order is sent for the short symbol with no position. The leg should be "
-    "chosen by which side actually has an order/fill (or by the leg that "
-    "exists) in the submit_error path."))
 def test_execute_pair_submit_error_on_second_leg_flattens_first():
-    """Short leg POST fails (500) after the long was accepted."""
-    calls = {"post": 0}
+    """Short leg POST fails (500) after the long was accepted.
+
+    The long was only ACCEPTED (filled_qty 0 at submit time); the flatten
+    must still close the long symbol (AAA) on the opposite side (sell),
+    never the short symbol that was never created.
+    """
+    post_bodies = []
 
     def broker(method, url, params, body):
-        if method == "POST":
-            calls["post"] += 1
-            if calls["post"] == 1:
+        if method == "POST" and url.endswith("/v2/orders"):
+            post_bodies.append(dict(body))
+            if len(post_bodies) == 1:
                 return 200, {"id": "o1", "status": "accepted"}
-            return 500, {"message": "boom"}
-        if method == "GET":
+            if len(post_bodies) == 2:
+                return 500, {"message": "boom"}
+            return 200, {"id": "f1", "status": "accepted"}
+        if method == "GET" and "/v2/orders/" in url:
             return 200, {"id": "o1", "status": "filled", "filled_qty": "10"}
         raise AssertionError(method)
 
@@ -427,8 +426,75 @@ def test_execute_pair_submit_error_on_second_leg_flattens_first():
     assert res.outcome == "one_sided_flattened"
     assert res.flattened_leg == "L"
     assert res.flatten is not None
-    assert res.flatten["symbol"] == "AAA"
-    assert res.flatten["side"] == "sell"
+    assert res.flatten["id"] == "f1"
+    # the flatten order actually sent: the created (long) leg, opposite side
+    assert post_bodies[2]["symbol"] == "AAA"
+    assert post_bodies[2]["side"] == "sell"
+    assert post_bodies[2]["qty"] == "10"
+    assert post_bodies[2]["client_order_id"] == "x226-p1-FLAT-L"
+    # long buy, failed short sell, then the flatten on the SAME leg/symbol
+    assert len(post_bodies) == 3
+    assert post_bodies[0]["symbol"] == "AAA" and post_bodies[0]["side"] == "buy"
+    assert post_bodies[1]["symbol"] == "BBB" and post_bodies[1]["side"] == "sell"
+    assert post_bodies[2]["symbol"] == "AAA"
+    assert post_bodies[2]["side"] == "sell"
+    assert all(b["symbol"] != "BBB" for b in post_bodies[2:])
+
+
+def test_flatten_lone_leg_with_only_short_created_flattens_short_symbol():
+    """Direction (b): short leg exists (accepted, filled_qty 0), long leg never
+    created. The flatten must BUY back the short symbol (BBB), not the long."""
+    sent = []
+
+    def broker(method, url, params, body):
+        if method == "POST" and url.endswith("/v2/orders"):
+            sent.append(dict(body))
+            return 200, {"id": "f1", "status": "accepted", "symbol": body["symbol"],
+                         "side": body["side"], "qty": body["qty"]}
+        raise AssertionError(method)
+
+    client = A.AlpacaPaperClient(_creds(), transport=A.FakeTransport(broker),
+                                 clock=lambda: 0.0, sleep=lambda s: None)
+    specs = {
+        "L": {"symbol": "AAA", "qty": 10, "side": "buy",
+              "client_order_id": "x226-p1-L"},
+        "S": {"symbol": "BBB", "qty": 20, "side": "sell",
+              "client_order_id": "x226-p1-S"},
+    }
+    orders = {"L": None, "S": {"id": "o2", "status": "accepted"}}
+    res = A._flatten_lone_leg(client, "p1", specs, orders, {"L": 10, "S": 20},
+                              "submit_error", "long leg never created",
+                              lambda s: None)
+    assert res.outcome == "one_sided_flattened"
+    assert res.flattened_leg == "S"
+    assert len(sent) == 1
+    assert sent[0]["symbol"] == "BBB"          # the created (short) leg
+    assert sent[0]["side"] == "buy"            # opposite of the short sell
+    assert sent[0]["qty"] == "20"
+    assert sent[0]["client_order_id"] == "x226-p1-FLAT-S"
+    assert res.flatten is not None and res.flatten["symbol"] == "BBB"
+
+
+def test_execute_pair_submit_error_with_no_live_leg_does_not_flatten_short_first():
+    """Long leg (submitted first) fails: no leg exists yet, so nothing is
+    flattened and no order is ever sent for the wrong symbol."""
+    post_bodies = []
+
+    def broker(method, url, params, body):
+        if method == "POST" and url.endswith("/v2/orders"):
+            post_bodies.append(dict(body))
+            return 500, {"message": "boom"}
+        raise AssertionError(method)
+
+    client = A.AlpacaPaperClient(_creds(), transport=A.FakeTransport(broker),
+                                 clock=lambda: 0.0, sleep=lambda s: None)
+    res = A.execute_pair(client, "p1", "AAA", 10, "BBB", 20, timeout_s=5,
+                         poll_interval_s=0.01, sleep=lambda s: None)
+    assert res.outcome == "both_failed"
+    assert res.flatten is None
+    assert res.flattened_leg is None
+    assert len(post_bodies) == 1
+    assert post_bodies[0]["symbol"] == "AAA" and post_bodies[0]["side"] == "buy"
 
 
 # ---------------------------------------------------------------------------

@@ -586,12 +586,40 @@ def _handle_timeout(client, pair_id, specs, orders, requested, sleep_fn):
                                reason="timeout_no_fill")
 
 
+def _leg_has_order(orders: dict, leg: str) -> bool:
+    """True when the leg has an order that reached the broker (accepted or filled)."""
+    o = orders.get(leg)
+    if not o:
+        return False
+    if _filled_qty(o) > 0:
+        return True
+    return str(o.get("status", "")).lower() in ("accepted", "filled",
+                                                "partially_filled")
+
+
 def _flatten_lone_leg(client, pair_id, specs, orders, requested, why, detail,
                       sleep_fn, force_leg: Optional[str] = None):
-    """Flatten the filled leg of a pair whose other leg is not filled."""
+    """Flatten the leg of a pair that actually has a live/filled order.
+
+    The leg is chosen by which side really exists at the broker -- filled or
+    merely accepted -- never by filled_qty alone. A long leg that was accepted
+    with filled_qty 0 right after submit must win over a short leg that was
+    never created (submit_error path), otherwise the flatten order would be
+    sent for the wrong symbol/side and leave a one-sided leg open.
+    """
     leg = force_leg
     if leg is None:
-        leg = "L" if _filled_qty(orders["L"]) > _filled_qty(orders["S"]) else "S"
+        long_qty, short_qty = _filled_qty(orders["L"]), _filled_qty(orders["S"])
+        if long_qty > short_qty:
+            leg = "L"
+        elif short_qty > long_qty:
+            leg = "S"
+        elif _leg_has_order(orders, "L") and not _leg_has_order(orders, "S"):
+            leg = "L"
+        elif _leg_has_order(orders, "S") and not _leg_has_order(orders, "L"):
+            leg = "S"
+        else:
+            leg = "L" if _leg_has_order(orders, "L") else "S"
     filled = _filled_qty(orders[leg]) or requested[leg]
     other = "S" if leg == "L" else "L"
     spec = specs[leg]
