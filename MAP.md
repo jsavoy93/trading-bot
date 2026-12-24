@@ -310,9 +310,28 @@ short; link files, not paragraphs.
   15-day cap), `sizing.py` (whole-share equal-dollar legs, `LEG_PCT`
   0.05, `MAX_OPEN_PAIRS` 6), `state.py` (JSON pair store, atomic writes,
   corrupt files quarantined, `DEFAULT_STATE_DIR`
-  /root/trading-data/xdata226-paper); tests:
+  /root/trading-data/xdata226-paper), `alpaca_client.py` (paper-only REST
+  client: `check_paper_base_url` refuses any non-paper URL, DAY market
+  orders tagged `x226-`, `execute_pair` flatten guard, `collision_guard`),
+  `edgar.py` (8-K look-back, SIC4, cached), `universes.py` (S&P 500/400
+  constituent caches);
+  `runner.py` = CLI entry point wiring those modules: subcommands
+  `after-close` (~16:15 ET: refresh caches, evaluate the close against the
+  tight_decay stop/profit target, mark exits, save state), `open-exits`
+  (~09:30:15 ET: gap-through stop/target, Day 15 cap, marked pairs — both
+  legs closed with DAY market orders), `open-entries` (~09:31:00 ET: S&P 400
+  gap scan, $5 prev-close / $5M median dollar-volume filters, 8-K exclusion,
+  same-SIC4 short peer, collision guard, equal-dollar sizing, paired
+  execution); flags `--leg-pct` (0.05), `--max-pairs` (6), `--state-dir`
+  (default /root/trading-data/xdata226-paper), `--dry-run` (log planned
+  orders, submit nothing), `--base-url` (paper only, refused otherwise);
+  `systemd/` = EXAMPLE service+timer templates for the three weekday ET
+  schedules (`ExecStart` at /root/strat-xdata226, `OnCalendar` in
+  America/New_York, systemd >= 242) — templates only, never installed or
+  enabled; tests (134 -> 156):
   `python -m pytest experiments/xdata226_paper/tests -q`. Built in 3 parts;
-  part 1 = strategy core + sizing + state.
+  part 1 = strategy core + sizing + state, part 2 = alpaca client + edgar +
+  universes, part 3 = runner CLI + tests + systemd templates.
 
 ## Alpaca data plan (ALPACA-FREE-DATA)
 - `src/data/alpaca_data_plan.py` — single switch `ALPACA_DATA_PLAN`
