@@ -1,0 +1,14 @@
+# XDATA-226 paper runner - EXAMPLE unit template. Not installed.
+[Unit]
+Description=XDATA-226 (tight_decay) paper open-entries - scan and open new pairs (09:31:00 ET weekdays)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/strat-xdata226
+Environment=PYTHONPATH=/root/strat-xdata226
+# Paper credentials come from the environment, never from this file:
+# EnvironmentFile=/etc/xdata226-paper.env
+ExecStart=/usr/bin/python3 -m experiments.xdata226_paper.runner open-entries --state-dir /root/trading-data/xdata226-paper
+TimeoutStartSec=300

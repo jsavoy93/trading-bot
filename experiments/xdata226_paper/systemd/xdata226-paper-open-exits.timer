@@ -1,0 +1,13 @@
+# XDATA-226 paper runner - EXAMPLE timer template. Not installed/enabled.
+[Unit]
+Description=XDATA-226 paper open-exits schedule (weekdays, America/New_York)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:30:15 America/New_York
+# Time-zone aware OnCalendar needs systemd >= 242.
+Persistent=false
+AccuracySec=1s
+Unit=xdata226-paper-open-exits.service
+
+[Install]
+WantedBy=timers.target
