@@ -328,16 +328,128 @@ def load_index(index: str, cache_dir: str | Path = DEFAULT_CACHE_DIR,
         f"({'; '.join(errors)}) and no usable cached copy in {cache_dir}")
 
 
+
+SEC_COMPANY_TICKERS_URL = edgar_mod.CIK_MAP_URL
+SEC_TICKERS_CACHE_FILE = "company_tickers.json"
+
+
+def normalize_ticker(ticker: str) -> str:
+    """Upper-case a ticker and fold share-class dots to hyphens (BRK.B -> BRK-B)."""
+    return str(ticker or "").strip().upper().replace(".", "-")
+
+
+def _mapping_from_sec_payload(raw: Any) -> dict[str, str]:
+    """SEC company_tickers.json (or our cached wrapper) -> normalized ticker -> CIK."""
+    if isinstance(raw, dict) and isinstance(raw.get("payload"), dict):
+        raw = raw["payload"]
+    if not isinstance(raw, dict):
+        return {}
+    mapping: dict[str, str] = {}
+    for row in raw.values():
+        if not isinstance(row, dict):
+            continue
+        ticker = normalize_ticker(str(row.get("ticker") or ""))
+        cik = _clean_cik(row.get("cik_str"))
+        if ticker and cik:
+            mapping[ticker] = cik
+    return mapping
+
+
+def _read_sec_ticker_cache(path: Path) -> dict[str, str]:
+    """Previously cached SEC ticker map, fresh or stale. Empty on any problem."""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return _mapping_from_sec_payload(raw)
+
+
+def _write_sec_ticker_cache(path: Path, raw: Any) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps({
+            "fetch_date": datetime.now(timezone.utc).date().isoformat(),
+            "payload": raw.get("payload") if isinstance(raw, dict) and isinstance(raw.get("payload"), dict) else raw,
+        }, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _download_sec_tickers() -> str:
+    """Fetch SEC company_tickers.json with the same polite User-Agent as edgar.py."""
+    return edgar_mod.http_get_text(
+        SEC_COMPANY_TICKERS_URL, edgar_mod.user_agent(), timeout=60)
+
+
+def load_sec_ticker_cik_map(cache_dir: str | Path,
+                           edgar_client: Optional[Any] = None,
+                           sec_fetch: Optional[Callable[[], str]] = None,
+                           today: Optional[date] = None) -> dict[str, str]:
+    """Normalized ticker -> 10-digit CIK from the free SEC ticker list.
+
+    Order: the EDGAR client's own ticker map (same-day cache or polite
+    fetch), a direct SEC fetch cached under ``cache_dir``, then any
+    previously cached copy (local universes cache, or the sibling EDGAR
+    cache) even if it is from an earlier day. Never raises: an empty map
+    means constituents keep whatever CIK the membership source provided.
+    """
+    cache_dir = Path(cache_dir)
+    local_cache = cache_dir / SEC_TICKERS_CACHE_FILE
+    edgar_cache = cache_dir.parent / "edgar" / SEC_TICKERS_CACHE_FILE
+
+    if edgar_client is not None and callable(getattr(edgar_client, "cik_map", None)):
+        try:
+            raw_map = edgar_client.cik_map(today=today)
+        except Exception:
+            raw_map = None
+        if isinstance(raw_map, dict) and raw_map:
+            mapping = {}
+            for key, value in raw_map.items():
+                ticker = normalize_ticker(str(key))
+                cik = _clean_cik(value)
+                if ticker and cik:
+                    mapping[ticker] = cik
+            if mapping:
+                return mapping
+
+    fetcher = sec_fetch or _download_sec_tickers
+    try:
+        raw = json.loads(fetcher())
+        mapping = _mapping_from_sec_payload(raw)
+        if mapping:
+            _write_sec_ticker_cache(local_cache, raw)
+            return mapping
+    except Exception:
+        pass
+
+    for path in (local_cache, edgar_cache):
+        mapping = _read_sec_ticker_cache(path)
+        if mapping:
+            return mapping
+    return {}
+
+
 def load_universes(cache_dir: str | Path = DEFAULT_CACHE_DIR,
                    fetch: Optional[Callable[[str, str], str]] = None,
                    today: Optional[date] = None,
                    max_age_days: float = MAX_AGE_DAYS,
                    edgar_client: Optional[Any] = None,
-                   with_sic: bool = False) -> list[UniverseRecord]:
+                   with_sic: bool = False,
+                   sec_fetch: Optional[Callable[[], str]] = None
+                   ) -> list[UniverseRecord]:
     """Pooled S&P 500 + S&P 400 rows (ticker, index set, CIK, SIC4).
 
     ``with_sic=True`` fills SIC4 via :mod:`edgar` (network/cached); when
     False (default) SIC4 stays None. shortable/easy_to_borrow are NOT here.
+
+    Constituents whose membership source has no CIK (the Wikipedia S&P 400
+    table has no CIK column) are backfilled from the SEC ticker list before
+    the SIC lookup, so SIC4 and the 8-K check can run for them. A CIK that
+    the membership source did provide is never overwritten.
     """
     sp500 = load_index(SP500, cache_dir, fetch, today, max_age_days)
     sp400 = load_index(SP400, cache_dir, fetch, today, max_age_days)
@@ -348,6 +460,13 @@ def load_universes(cache_dir: str | Path = DEFAULT_CACHE_DIR,
             entry["indices"].add(label)
             if cik and not entry["cik"]:
                 entry["cik"] = cik
+    if any(not entry["cik"] for entry in pooled.values()):
+        sec_map = load_sec_ticker_cik_map(
+            cache_dir, edgar_client=edgar_client, sec_fetch=sec_fetch, today=today)
+        if sec_map:
+            for sym, entry in pooled.items():
+                if not entry["cik"]:
+                    entry["cik"] = sec_map.get(normalize_ticker(sym))
     out: list[UniverseRecord] = []
     for sym in sorted(pooled):
         entry = pooled[sym]
