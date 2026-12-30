@@ -427,10 +427,15 @@ def build_prep_payload(client: Any, state_dir: str | os.PathLike, *,
         prev_close[sym] = value
         prev_close_date[sym] = when
         if when is not None and when != t1_iso:
+            # The bar used as prev_close is not dated the last trading day
+            # before today: do NOT use that value.  Fall back to a checked
+            # snapshot bar dated t-1, else skip the symbol.
             _log(f"prep: prev_close for {sym} is dated {when}, expected "
-                 f"{t1_iso} (holiday/short week?); using it as the last "
-                 f"completed bar before {t0_iso}")
-        elif when is None:
+                 f"{t1_iso}; ignoring it and falling back to snapshot / skip")
+            prev_close[sym] = None
+            prev_close_date[sym] = None
+            value, when = None, None
+        if when is None:
             # bars missing/unusable -> last chance: snapshot bar dated t-1
             fallback = None
             for snap_chunk in _chunks([sym], SNAPSHOT_CHUNK):
@@ -442,7 +447,7 @@ def build_prep_payload(client: Any, state_dir: str | os.PathLike, *,
                 fallback = _snap_prev_close_checked(snap, t1=t1_date)
             if fallback is not None:
                 _log(f"prep: prev_close for {sym} from snapshot bar dated "
-                     f"{t1_iso} (no usable daily bars)")
+                     f"{t1_iso} (no usable t-1 daily bar)")
                 prev_close[sym] = fallback
                 prev_close_date[sym] = t1_iso
             else:

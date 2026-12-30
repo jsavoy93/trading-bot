@@ -167,12 +167,17 @@ def _uni(symbol, indices, sic4="1234", cik=None):
 class FakeEdgar:
     """EDGAR stand-in: no network, 8-K answer configurable."""
 
-    def __init__(self, has_8k=False):
+    def __init__(self, has_8k=False, raise_on_ask=False):
         self.has_8k = bool(has_8k)
+        self.raise_on_ask = bool(raise_on_ask)
         self.asked = []
+        self.kwargs = []
 
-    def has_recent_8k(self, cik, t_minus_1_date, t_date):
+    def has_recent_8k(self, cik, t_minus_1_date, t_date, **kw):
         self.asked.append((cik, str(t_minus_1_date), str(t_date)))
+        self.kwargs.append(dict(kw))
+        if self.raise_on_ask:
+            raise RuntimeError("EDGAR down")
         return self.has_8k
 
     def sic4(self, cik, today=None):

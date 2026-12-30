@@ -38,6 +38,7 @@ class PrepBroker(TR.Broker):
         self.assets_listed = listed
         self.snapshot_calls = 0
         self.bar_calls = 0
+        self.page_limit = kw.get("page_limit")
 
     def _handle(self, method, url, params, body):
         path = url.split("paper-api.alpaca.markets")[-1]
@@ -57,12 +58,43 @@ class PrepBroker(TR.Broker):
             self.snapshot_calls += 1
         if method == "GET" and path == "/v2/stocks/bars":
             self.bar_calls += 1
-            wanted = [s for s in str(params.get("symbols", "")).upper().split(",") if s]
-            if len(wanted) > 1:      # multi-symbol (prep) request
-                days = int(params.get("limit", 40))
-                return 200, {"bars": {s: list(self.bars_value.get(s, []))[-days:]
-                                      for s in wanted}}
+            return self._alpaca_bars(params)
         return super()._handle(method, url, params, body)
+
+    def _alpaca_bars(self, params):
+        """Emulate real /v2/stocks/bars semantics.
+
+        * ``start`` omitted -> beginning of TODAY (real Alpaca default), so the
+          bars dated before today are NOT returned;
+        * ``end`` defaults to today;
+        * ``limit`` is a TOTAL across all symbols in the request;
+        * ``next_page_token`` returns the next slice (page size
+          ``self.page_limit`` if set, else ``limit``).
+        """
+        wanted = [s for s in str(params.get("symbols", "")).upper().split(",") if s]
+        start = str(params.get("start") or TODAY.isoformat())[:10]
+        end = str(params.get("end") or TODAY.isoformat())[:10]
+        limit = int(params.get("limit") or 1000)
+        page_cap = int(self.page_limit or limit)
+        token = params.get("page_token")
+        offset = int(token.split(":")[1]) if token else 0
+        rows = []
+        for sym in wanted:
+            for b in self.bars_value.get(sym, []):
+                day = str(b.get("t", ""))[:10]
+                if start <= day <= end:
+                    rows.append((sym, day, b))
+        rows.sort(key=lambda r: (r[1], wanted.index(r[0])))
+        size = min(limit, page_cap)
+        page = rows[offset:offset + size]
+        out = {}
+        for sym, _day, b in page:
+            out.setdefault(sym, []).append(b)
+        res = {"bars": out}
+        nxt = offset + size
+        if nxt < len(rows):
+            res["next_page_token"] = f"p:{nxt}"
+        return 200, res
 
 
 class MapEdgar:
@@ -74,9 +106,11 @@ class MapEdgar:
         self.errors = set(errors)
         self.has_8k = bool(has_8k)
         self.asked = []
+        self.kwargs = []
 
-    def has_recent_8k(self, cik, d1, d2):
+    def has_recent_8k(self, cik, d1, d2, **kw):
         self.asked.append((cik, str(d1), str(d2)))
+        self.kwargs.append(dict(kw))
         if cik in self.errors:
             raise RuntimeError("EDGAR down")
         if str(d1) == str(d2):

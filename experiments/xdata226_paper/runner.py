@@ -452,6 +452,31 @@ def _log_stage(stage: str, started: float) -> None:
     log.info("open-entries: stage %s finished in %.2fs", stage, time.monotonic() - started)
 
 
+def _live_prev_close(snap: Mapping[str, Any], pre: Mapping[str, Any],
+                      today: Optional[_dt.date]) -> Optional[float]:
+    """Previous close used for the gap at the open.
+
+    Preference: the live snapshot ``prevDailyBar.c`` (after the open this is
+    t-1).  Only if that is missing fall back to the prep ``prev_close`` - and
+    only when the prep bar is dated the last trading day before today (never
+    a stale value from an earlier session).
+    """
+    live = (snap.get("prevDailyBar") or {}).get("c")
+    if live is not None:
+        return live
+    value = pre.get("prev_close")
+    if value is None:
+        return None
+    when = pre.get("prev_close_date")
+    if today is not None:
+        t1 = _iso(_prev_weekday(today))
+        if when != t1:
+            log.warning("open-entries: prep prev_close stamped %s (expected %s); "
+                        "ignoring it", when, t1)
+            return None
+    return value
+
+
 def _fast_long_candidates(client: Any, payload: dict, snapshots: dict, *,
                           today: Optional[_dt.date] = None,
                           edgar: Optional[EdgarClient] = None) -> list[_Candidate]:
@@ -464,7 +489,6 @@ def _fast_long_candidates(client: Any, payload: dict, snapshots: dict, *,
     cands: list[_Candidate] = []
     universe_rows = prep_mod.universe_rows_from_payload(payload)
     sp400 = [u for u in universe_rows if u.in_index(universes.SP400)]
-    out: list[_Candidate] = []
     for rec in sp400:
         sym = rec.ticker
         snap = (snapshots or {}).get(sym) or {}
@@ -472,9 +496,7 @@ def _fast_long_candidates(client: Any, payload: dict, snapshots: dict, *,
         if open_price is None:
             open_price = (snap.get("minuteBar") or {}).get("c")
         pre = prep_mod.prep_inputs(payload, sym)
-        prev_close = pre["prev_close"]
-        if prev_close is None:
-            prev_close = (snap.get("prevDailyBar") or {}).get("c")
+        prev_close = _live_prev_close(snap, pre, today)
         if open_price is None or prev_close is None:
             continue
         gap = _gap(float(open_price), float(prev_close))
@@ -515,15 +537,13 @@ def _fast_peer_pool(payload: dict, snapshots: dict, long_symbol: str,
         if open_price is None:
             open_price = (snap.get("minuteBar") or {}).get("c")
         pre = prep_mod.prep_inputs(payload, sym)
-        prev_close = pre["prev_close"]
-        if prev_close is None:
-            prev_close = (snap.get("prevDailyBar") or {}).get("c")
+        prev_close = _live_prev_close(snap, pre, today)
         if open_price is None or prev_close is None:
             continue
         gap = _gap(float(open_price), float(prev_close))
         if gap is None:
             continue
-        has_8k = bool(pre["has_8k_t1"])
+        has_8k = bool(pre["has_8k_t1"]) or bool(pre["has_8k_t"])
         if today is not None and not has_8k:
             has_8k = _fast_8k_recheck(edgar, sym, _cik_for(payload, sym), today)
         out.append(strategy.ShortPeerCandidate(
@@ -536,11 +556,20 @@ def _fast_peer_pool(payload: dict, snapshots: dict, long_symbol: str,
 
 def _fast_8k_recheck(edgar: Optional[EdgarClient], symbol: str, cik: Optional[str],
                      today: _dt.date) -> bool:
-    """Fail-closed re-check of 8-K/8-K-A filings dated today (t) for one symbol."""
+    """Fail-closed re-check of 8-K/8-K-A filings dated t-1 or t for one symbol.
+
+    Forces a fresh SEC fetch (``force_refresh=True``) so the cache cannot hide
+    a filing made since the prep run.  A missing client/CIK or any error means
+    ``True`` (no entry / peer excluded).
+    """
     if edgar is None or not cik:
-        return False
+        log.warning("open-entries: EDGAR 8-K re-check unavailable for %s (no client/cik); "
+                    "fail closed", symbol)
+        return True
+    t1 = _iso(_prev_weekday(today))
+    t0 = _iso(today)
     try:
-        return bool(edgar.has_recent_8k(cik, _iso(today), _iso(today)))
+        return bool(edgar.has_recent_8k(cik, t1, t0, force_refresh=True))
     except Exception as exc:
         log.warning("open-entries: EDGAR 8-K re-check failed for %s: %s", symbol, exc)
         return True                    # fail closed: no entry when the check errors
