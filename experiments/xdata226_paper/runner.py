@@ -42,7 +42,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from . import alpaca_client as A
 from . import prep as prep_mod
@@ -350,8 +350,15 @@ def _scan_long_candidates(client: Any, universe_rows: Iterable[universes.Univers
 
 
 def _peer_pool(client: Any, universe_rows: Iterable[universes.UniverseRecord],
-               long_symbol: str, long_sic4: str) -> list[strategy.ShortPeerCandidate]:
-    """Same-SIC4 S&P 500+400 peers with asset flags + gap + volume."""
+               long_symbol: str, long_sic4: str, *, today: Optional[_dt.date] = None,
+               edgar: Optional[EdgarClient] = None) -> list[strategy.ShortPeerCandidate]:
+    """Same-SIC4 S&P 500+400 peers with asset flags + gap + volume.
+
+    ``has_recent_8k`` is populated the same way for every peer: EDGAR
+    ``has_recent_8k(cik, t-1, t)`` (fail closed: an error means True, so the
+    peer is excluded).  ``strategy._peer_eligible`` then applies the
+    "no 8-K/8-K-A on t-1 or t" rule to short peers too.
+    """
     pool = [u for u in (universe_rows or [])
             if u.ticker != long_symbol
             and (u.in_index(universes.SP500) or u.in_index(universes.SP400))]
@@ -359,6 +366,9 @@ def _peer_pool(client: Any, universe_rows: Iterable[universes.UniverseRecord],
     if not pool:
         return []
     symbols = sorted({u.ticker for u in pool})
+    by_symbol = {u.ticker: u for u in pool}
+    t1 = _iso(_prev_weekday(today)) if today is not None else None
+    t0 = _iso(today) if today is not None else None
     try:
         snaps = client.snapshots(symbols)
     except Exception as exc:
@@ -384,10 +394,18 @@ def _peer_pool(client: Any, universe_rows: Iterable[universes.UniverseRecord],
             bars = client.daily_bars(sym, days=30)
         except Exception:
             bars = []
+        rec = by_symbol.get(sym)
+        has_8k = False
+        if edgar is not None and rec is not None and rec.cik and t1 and t0:
+            try:
+                has_8k = bool(edgar.has_recent_8k(rec.cik, t1, t0))
+            except Exception as exc:
+                log.warning("open-entries: EDGAR 8-K check failed for peer %s: %s", sym, exc)
+                has_8k = True      # fail closed: exclude the peer when the check errors
         out.append(strategy.ShortPeerCandidate(
             symbol=sym, sic4=str(long_sic4), gap=float(gap), prev_close=float(prev_close),
             median_dollar_volume=_median_dollar_volume(bars) or 0.0,
-            has_recent_8k=False,
+            has_recent_8k=has_8k,
             shortable=bool((flags or {}).get("shortable", False)),
             easy_to_borrow=bool((flags or {}).get("easy_to_borrow", False))))
     return out
@@ -409,12 +427,41 @@ def _existing_orders(rec: state.PairRecord) -> bool:
 # ---------------------------------------------------------------------------
 # open-entries -- FAST path (reads today's prep cache; never the slow scan)
 # ---------------------------------------------------------------------------
+def _batched_snapshots(client: Any, symbols: Sequence[str]) -> dict:
+    """Opening snapshots for the full pooled universe (S&P 500 + S&P 400).
+
+    Chunked (``prep.SNAPSHOT_CHUNK``) so the whole pool is at most a handful
+    of batched calls.  A failed chunk logs a warning and contributes no
+    snapshots (those symbols are skipped for this run).
+    """
+    out: dict = {}
+    syms = sorted({str(s).strip().upper() for s in symbols if str(s).strip()})
+    for chunk in prep_mod._chunks(syms, prep_mod.SNAPSHOT_CHUNK):
+        try:
+            got = client.snapshots(chunk) or {}
+        except Exception as exc:
+            log.warning("open-entries: snapshot chunk failed (%d symbols): %s",
+                        len(chunk), exc)
+            continue
+        if isinstance(got, Mapping):
+            out.update(got)
+    return out
+
+
 def _log_stage(stage: str, started: float) -> None:
     log.info("open-entries: stage %s finished in %.2fs", stage, time.monotonic() - started)
 
 
-def _fast_long_candidates(client: Any, payload: dict, snapshots: dict) -> list[_Candidate]:
-    """Long candidates from the prep cache + today's batched snapshots."""
+def _fast_long_candidates(client: Any, payload: dict, snapshots: dict, *,
+                          today: Optional[_dt.date] = None,
+                          edgar: Optional[EdgarClient] = None) -> list[_Candidate]:
+    """Long candidates from the prep cache + today's batched snapshots.
+
+    A candidate that passes the cache filters and the gap window gets one
+    fail-closed day-t EDGAR re-check (``_fast_8k_recheck``); an error means
+    has_8k=True and the name is not traded.
+    """
+    cands: list[_Candidate] = []
     universe_rows = prep_mod.universe_rows_from_payload(payload)
     sp400 = [u for u in universe_rows if u.in_index(universes.SP400)]
     out: list[_Candidate] = []
@@ -439,14 +486,28 @@ def _fast_long_candidates(client: Any, payload: dict, snapshots: dict) -> list[_
             median_dollar_volume=pre["median_dollar_volume"], has_recent_8k=has_8k)
         if not ok:
             continue
-        out.append(_Candidate(sym, rec.cik, rec.sic4, float(open_price),
-                              float(prev_close), float(gap)))
+        cands.append(_Candidate(sym, rec.cik, rec.sic4, float(open_price),
+                                float(prev_close), float(gap)))
+    out: list[_Candidate] = []
+    for cand in cands:
+        if today is not None and _fast_8k_recheck(edgar, cand.symbol, cand.cik, today):
+            log.info("open-entries: %s has an 8-K dated %s; not a candidate",
+                     cand.symbol, _iso(today))
+            continue
+        out.append(cand)
     return out
 
 
 def _fast_peer_pool(payload: dict, snapshots: dict, long_symbol: str,
-                    long_sic4: str) -> list[strategy.ShortPeerCandidate]:
-    """Same-SIC4 peer candidates from the prep cache + today's snapshots."""
+                    long_sic4: str, *, today: Optional[_dt.date] = None,
+                    edgar: Optional[EdgarClient] = None) -> list[strategy.ShortPeerCandidate]:
+    """Same-SIC4 peer candidates from the prep cache + today's snapshots.
+
+    ``has_recent_8k`` = prep ``has_8k_t1`` (8-K/8-K-A on t-1) OR a fail-closed
+    day-t EDGAR re-check (``_fast_8k_recheck``: error -> True).  Set BEFORE
+    ``strategy.select_short_peer`` so an 8-K peer is excluded and the next
+    eligible peer is chosen, exactly like the tested rules.
+    """
     out: list[strategy.ShortPeerCandidate] = []
     for sym in prep_mod.peer_candidates(payload, long_symbol, long_sic4):
         snap = (snapshots or {}).get(sym) or {}
@@ -462,10 +523,13 @@ def _fast_peer_pool(payload: dict, snapshots: dict, long_symbol: str,
         gap = _gap(float(open_price), float(prev_close))
         if gap is None:
             continue
+        has_8k = bool(pre["has_8k_t1"])
+        if today is not None and not has_8k:
+            has_8k = _fast_8k_recheck(edgar, sym, _cik_for(payload, sym), today)
         out.append(strategy.ShortPeerCandidate(
             symbol=sym, sic4=str(long_sic4), gap=float(gap), prev_close=float(prev_close),
             median_dollar_volume=float(pre["median_dollar_volume"] or 0.0),
-            has_recent_8k=False, shortable=bool(pre["shortable"]),
+            has_recent_8k=has_8k, shortable=bool(pre["shortable"]),
             easy_to_borrow=bool(pre["easy_to_borrow"])))
     return out
 
@@ -480,10 +544,6 @@ def _fast_8k_recheck(edgar: Optional[EdgarClient], symbol: str, cik: Optional[st
     except Exception as exc:
         log.warning("open-entries: EDGAR 8-K re-check failed for %s: %s", symbol, exc)
         return True                    # fail closed: no entry when the check errors
-
-
-def _fail_open_entries(results: dict) -> dict:
-    return {"skipped": [], "error": "prep_cache_unavailable", "prep": results}
 
 
 def run_open_entries_fast(args: argparse.Namespace, *, client: Any, store: state.PairStore,
@@ -503,16 +563,13 @@ def run_open_entries_fast(args: argparse.Namespace, *, client: Any, store: state
 
     stage = time.monotonic()
     universe_rows = prep_mod.universe_rows_from_payload(payload)
-    sp400 = sorted(u.ticker for u in universe_rows if u.in_index(universes.SP400))
-    try:
-        snaps = client.snapshots(sp400) if sp400 else {}
-    except Exception as exc:
-        log.warning("open-entries: snapshot fetch failed: %s", exc)
-        snaps = {}
+    pooled = sorted(u.ticker for u in universe_rows
+                    if u.in_index(universes.SP400) or u.in_index(universes.SP500))
+    snaps = _batched_snapshots(client, pooled)
     _log_stage("snapshots", stage)
 
     stage = time.monotonic()
-    candidates = _fast_long_candidates(client, payload, snaps)
+    candidates = _fast_long_candidates(client, payload, snaps, today=today, edgar=edgar)
     _log_stage("long_scan", stage)
 
     summary: dict[str, Any] = {"candidates": len(candidates), "opened": [], "skipped": []}
@@ -542,7 +599,8 @@ def run_open_entries_fast(args: argparse.Namespace, *, client: Any, store: state
                 log.warning("open-entries: equity fetch failed: %s", exc)
                 summary["error"] = str(exc)
                 break
-        peers = _fast_peer_pool(payload, snaps, cand.symbol, cand.sic4 or "")
+        peers = _fast_peer_pool(payload, snaps, cand.symbol, cand.sic4 or "",
+                                today=today, edgar=edgar)
         if not peers:
             summary["skipped"].append({"symbol": cand.symbol, "reason": "no_peer"})
             continue
@@ -550,13 +608,6 @@ def run_open_entries_fast(args: argparse.Namespace, *, client: Any, store: state
                                          long_sic4=cand.sic4 or "")
         if peer is None:
             summary["skipped"].append({"symbol": cand.symbol, "reason": "no_peer"})
-            continue
-        # Fail-closed 8-K re-check for filings dated t (candidates only).
-        if _fast_8k_recheck(edgar, cand.symbol, cand.cik, today):
-            summary["skipped"].append({"symbol": cand.symbol, "reason": "has_8k_today"})
-            continue
-        if _fast_8k_recheck(edgar, peer.symbol, _cik_for(payload, peer.symbol), today):
-            summary["skipped"].append({"symbol": peer.symbol, "reason": "has_8k_today"})
             continue
         directions = {cand.symbol: "buy", peer.symbol: "sell"}
         surviving, skips = A.collision_guard(
@@ -671,7 +722,8 @@ def run_open_entries(args: argparse.Namespace, *, client: Any, store: state.Pair
                 log.warning("open-entries: equity fetch failed: %s", exc)
                 summary["error"] = str(exc)
                 return summary
-        peers = _peer_pool(client, universe_rows, cand.symbol, cand.sic4 or "")
+        peers = _peer_pool(client, universe_rows, cand.symbol, cand.sic4 or "",
+                           today=today, edgar=edgar)
         if not peers:
             summary["skipped"].append({"symbol": cand.symbol, "reason": "no_peer"})
             continue
