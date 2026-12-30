@@ -33,8 +33,9 @@ class PrepBroker(TR.Broker):
     """Broker + the two batched routes prep uses (assets list, multi bars)."""
 
     def __init__(self, **kw):
+        listed = bool(kw.pop("assets_listed", True))
         super().__init__(**kw)
-        self.assets_listed = bool(kw.pop("assets_listed", True))
+        self.assets_listed = listed
         self.snapshot_calls = 0
         self.bar_calls = 0
 
