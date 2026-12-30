@@ -1,0 +1,376 @@
+"""Tests for the XDATA-226 pre-market prep cache and the fast open-entries path.
+
+Zero network (same autouse socket guard as test_runner).  All broker IO goes
+through the in-memory ``Broker`` from test_runner, extended here with the
+routes the prep pass uses (``/v2/assets`` list and multi-symbol bars).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+from experiments.xdata226_paper import prep, runner, state, universes
+from experiments.xdata226_paper.tests import test_runner as TR
+
+TODAY = dt.date(2026, 12, 18)          # Friday; t-1 = 2026-12-17 (Thursday)
+T1 = "2026-12-17"
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    import socket
+
+    def _blocked(*args, **kwargs):
+        raise AssertionError("network access attempted in a unit test")
+
+    monkeypatch.setattr(socket, "socket", _blocked)
+    monkeypatch.setattr(socket, "connect", _blocked, raising=False)
+
+
+class PrepBroker(TR.Broker):
+    """Broker + the two batched routes prep uses (assets list, multi bars)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.assets_listed = bool(kw.pop("assets_listed", True))
+        self.snapshot_calls = 0
+        self.bar_calls = 0
+
+    def _handle(self, method, url, params, body):
+        path = url.split("paper-api.alpaca.markets")[-1]
+        if url.startswith("https://data.alpaca.markets"):
+            path = url.split("data.alpaca.markets")[-1]
+        if method == "GET" and path == "/v2/assets":
+            if not self.assets_listed:
+                return 500, {"message": "boom"}
+            rows = []
+            for sym, a in self.assets_value.items():
+                rows.append({"symbol": sym, "class": "us_equity",
+                             "shortable": bool(a.get("shortable", False)),
+                             "easy_to_borrow": bool(a.get("easy_to_borrow", False)),
+                             "tradable": bool(a.get("tradable", True))})
+            return 200, rows
+        if path == "/v2/stocks/snapshots":
+            self.snapshot_calls += 1
+        if method == "GET" and path == "/v2/stocks/bars":
+            self.bar_calls += 1
+            wanted = [s for s in str(params.get("symbols", "")).upper().split(",") if s]
+            if len(wanted) > 1:      # multi-symbol (prep) request
+                days = int(params.get("limit", 40))
+                return 200, {"bars": {s: list(self.bars_value.get(s, []))[-days:]
+                                      for s in wanted}}
+        return super()._handle(method, url, params, body)
+
+
+class MapEdgar:
+    """EDGAR stand-in: 8-K answers keyed by (cik, t0) — t-1 vs t can differ."""
+
+    def __init__(self, *, t1=(), t=(), errors=(), has_8k=False):
+        self.t1 = set(t1)
+        self.t = set(t)
+        self.errors = set(errors)
+        self.has_8k = bool(has_8k)
+        self.asked = []
+
+    def has_recent_8k(self, cik, d1, d2):
+        self.asked.append((cik, str(d1), str(d2)))
+        if cik in self.errors:
+            raise RuntimeError("EDGAR down")
+        if str(d1) == str(d2):
+            if str(d1) == TODAY.isoformat():
+                return cik in self.t
+            return cik in self.t1
+        return self.has_8k or cik in self.t1 or cik in self.t
+
+    def sic4(self, cik, today=None):
+        return "7372"
+
+
+def _cik(sym):
+    return f"000{sym}"
+
+
+def _universe():
+    return [
+        TR._uni("DRO", [universes.SP400], sic4="7372", cik=_cik("DRO")),
+        TR._uni("PEER", [universes.SP500], sic4="7372", cik=_cik("PEER")),
+        TR._uni("PEER2", [universes.SP500], sic4="7372", cik=_cik("PEER2")),
+        TR._uni("OTHER", [universes.SP400], sic4="9999", cik=_cik("OTHER")),
+    ]
+
+
+def _scene(*, peer_gap=0.004, peer2_gap=0.02, long_gap=-0.035,
+           edgar=None, broker_cls=PrepBroker, assets_listed=True):
+    """DRO (long) + PEER (S&P 500 only, gap ~0.4%) + PEER2 (S&P 500 only, 2%)."""
+    snaps = {
+        "DRO": TR._snap(50.0 * (1 + long_gap), 50.0),
+        "PEER": TR._snap(40.0 * (1 + peer_gap), 40.0),
+        "PEER2": TR._snap(30.0 * (1 + peer2_gap), 30.0),
+        "OTHER": TR._snap(20.0, 20.0),
+    }
+    bars = {s: TR._bars(p) for s, p in
+            (("DRO", 50.0), ("PEER", 40.0), ("PEER2", 30.0), ("OTHER", 20.0))}
+    assets = {
+        "DRO": {"shortable": False, "easy_to_borrow": False, "tradable": True},
+        "PEER": {"shortable": True, "easy_to_borrow": True, "tradable": True},
+        "PEER2": {"shortable": True, "easy_to_borrow": True, "tradable": True},
+        "OTHER": {"shortable": True, "easy_to_borrow": True, "tradable": True},
+    }
+    broker = broker_cls(snapshots=snaps, bars=bars, assets=assets,
+                        assets_listed=assets_listed)
+    return broker, _universe(), (edgar if edgar is not None else MapEdgar())
+
+
+def _build_prep(tmp_path, broker, uni, edgar):
+    args = TR._args("prep", tmp_path)
+    res = runner.run_prep(args, client=broker.client(),
+                          store=state.PairStore(str(tmp_path)), today=TODAY,
+                          edgar=edgar, universe_rows=uni)
+    return res
+
+
+# ---------------------------------------------------------------------------
+# prep: cache format, atomic write, no orders
+# ---------------------------------------------------------------------------
+def test_prep_writes_cache_atomically_and_places_no_orders(tmp_path):
+    broker, uni, edgar = _scene()
+    res = _build_prep(tmp_path, broker, uni, edgar)
+    path = prep.prep_path(tmp_path, TODAY)
+    assert path.name == "prep-2026-12-18.json"
+    assert path.exists() and res["orders"] == 0
+    assert broker.order_posts() == []
+    assert list(path.parent.glob("*.tmp-*")) == []
+    import json
+    payload = json.loads(path.read_text())
+    assert payload["schema"] == prep.SCHEMA
+    assert payload["trading_date"] == "2026-12-18"
+    assert payload["t_minus_1"] == T1
+    assert payload["built_at"]
+    assert payload["symbols"] == ["DRO", "OTHER", "PEER", "PEER2"]
+    for key in ("prev_close", "median_dollar_volume", "closes", "has_8k_t1",
+                "has_8k_t", "flags"):
+        assert set(payload[key]) == set(payload["symbols"]), key
+    assert payload["peers"]["7372"] == ["DRO", "PEER", "PEER2"]
+    assert payload["flags"]["PEER"] == {"shortable": True, "easy_to_borrow": True,
+                                        "tradable": True}
+    row = [r for r in payload["universe"] if r["ticker"] == "DRO"][0]
+    assert row["cik"] == _cik("DRO") and row["sic4"] == "7372"
+    # batched: one snapshot call + one multi-bars call for the whole universe
+    assert broker.snapshot_calls == 1 and broker.bar_calls == 1
+
+
+def test_prep_records_8k_t1_and_t_flags(tmp_path):
+    edgar = MapEdgar(t1={_cik("OTHER")}, t={_cik("PEER")})
+    broker, uni, _ = _scene(edgar=edgar)
+    _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    assert payload["has_8k_t1"]["OTHER"] is True
+    assert payload["has_8k_t1"]["DRO"] is False
+    assert payload["has_8k_t"]["PEER"] is True
+    assert payload["has_8k_t"]["PEER2"] is False
+
+
+# ---------------------------------------------------------------------------
+# load_prep: missing / stale / corrupt / wrong schema
+# ---------------------------------------------------------------------------
+def test_load_prep_missing_stale_corrupt_wrong_schema(tmp_path):
+    with pytest.raises(prep.PrepCacheError):
+        prep.load_prep(tmp_path, TODAY)
+    broker, uni, edgar = _scene()
+    _build_prep(tmp_path, broker, uni, edgar)
+    assert prep.load_prep(tmp_path, TODAY)["trading_date"] == "2026-12-18"
+    with pytest.raises(prep.PrepCacheError):
+        prep.load_prep(tmp_path, dt.date(2026, 12, 21))       # stale
+    prep.prep_path(tmp_path, TODAY).write_text("{not json")
+    with pytest.raises(prep.PrepCacheError):
+        prep.load_prep(tmp_path, TODAY)                        # corrupt
+
+
+def test_load_prep_rejects_wrong_schema(tmp_path):
+    broker, uni, edgar = _scene()
+    _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    payload["schema"] = prep.SCHEMA + 1
+    prep.write_prep(tmp_path, payload)
+    with pytest.raises(prep.PrepCacheError):
+        prep.load_prep(tmp_path, TODAY)
+
+
+# ---------------------------------------------------------------------------
+# fallback: missing / stale / corrupt cache => WARNING, skip, no slow scan
+# ---------------------------------------------------------------------------
+def _no_slow_path(monkeypatch):
+    def _boom(*a, **k):
+        raise AssertionError("slow universe/SIC path must never run at the open")
+    monkeypatch.setattr(universes, "load_universes", _boom)
+    monkeypatch.setattr(runner, "_universes", _boom)
+    monkeypatch.setattr(runner, "_scan_long_candidates", _boom)
+
+
+def _run_fast(tmp_path, broker, edgar, *, dry_run=False):
+    args = TR._args("open-entries", tmp_path, dry_run=dry_run)
+    return runner.run_open_entries_fast(args, client=broker.client(),
+                                        store=state.PairStore(str(tmp_path)),
+                                        today=TODAY, edgar=edgar)
+
+
+def test_missing_cache_skips_entries_with_warning(tmp_path, monkeypatch, caplog):
+    _no_slow_path(monkeypatch)
+    broker, uni, edgar = _scene()
+    with caplog.at_level("WARNING", logger="xdata226.runner"):
+        res = _run_fast(tmp_path, broker, edgar)
+    assert res["candidates"] == 0 and res["opened"] == []
+    assert res["prep"]["skipped"] is True
+    assert any("prep cache missing/stale" in r.getMessage() for r in caplog.records)
+    assert broker.order_posts() == []
+    assert broker.snapshot_calls == 0
+
+
+def test_stale_cache_skips_entries_with_warning(tmp_path, monkeypatch, caplog):
+    _no_slow_path(monkeypatch)
+    broker, uni, edgar = _scene()
+    _build_prep(tmp_path, broker, uni, edgar)
+    # Move today's cache to yesterday -> stale for TODAY.
+    src = prep.prep_path(tmp_path, TODAY)
+    dst = prep.prep_path(tmp_path, dt.date(2026, 12, 17))
+    dst.write_text(src.read_text())
+    src.unlink()
+    before = len(broker.order_posts())
+    with caplog.at_level("WARNING", logger="xdata226.runner"):
+        res = _run_fast(tmp_path, broker, edgar)
+    assert res["candidates"] == 0 and res["opened"] == []
+    assert any("prep cache missing/stale" in r.getMessage() for r in caplog.records)
+    assert len(broker.order_posts()) == before == 0
+
+
+def test_corrupt_cache_skips_entries_with_warning(tmp_path, monkeypatch, caplog):
+    _no_slow_path(monkeypatch)
+    broker, uni, edgar = _scene()
+    path = prep.prep_path(tmp_path, TODAY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{truncated")
+    with caplog.at_level("WARNING", logger="xdata226.runner"):
+        res = _run_fast(tmp_path, broker, edgar)
+    assert res["candidates"] == 0 and res["opened"] == []
+    assert any("prep cache missing/stale" in r.getMessage() for r in caplog.records)
+    assert broker.order_posts() == []
+
+
+# ---------------------------------------------------------------------------
+# equivalence: old path vs prep + fast path
+# ---------------------------------------------------------------------------
+def _decisions(res, broker):
+    return {
+        "opened": [o["pair_id"] for o in res["opened"]],
+        "common": res["candidates"],
+        "orders": [(p["body"]["symbol"], p["body"]["side"], p["body"]["qty"],
+                    p["body"]["client_order_id"]) for p in broker.order_posts()],
+    }
+
+
+def test_fast_path_matches_old_path_with_sp500_only_peer(tmp_path, monkeypatch):
+    # old path on a fresh state dir
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir.mkdir(); new_dir.mkdir()
+    broker_old, uni_old, edgar_old = _scene()
+    res_old = runner.run_open_entries(
+        TR._args("open-entries", old_dir), client=broker_old.client(),
+        store=state.PairStore(str(old_dir)), today=TODAY, edgar=edgar_old,
+        universe_rows=uni_old)
+    # prep + fast path
+    broker_new, uni_new, edgar_new = _scene()
+    _build_prep(new_dir, broker_new, uni_new, edgar_new)
+    res_new = _run_fast(new_dir, broker_new, edgar_new)
+    d_old, d_new = _decisions(res_old, broker_old), _decisions(res_new, broker_new)
+    assert d_old["opened"] == d_new["opened"] == ["x226-20261218-DRO-PEER"]
+    assert d_old["common"] == d_new["common"] == 1
+    assert d_old["orders"] == d_new["orders"] and len(d_new["orders"]) == 2
+    assert d_new["orders"][1][0] == "PEER"        # S&P 500-only peer was selectable
+
+
+def test_fast_path_matches_old_path_when_best_peer_has_8k_today(tmp_path):
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir.mkdir(); new_dir.mkdir()
+    edgar_old = MapEdgar(t={_cik("PEER")})
+    broker_old, uni_old, _ = _scene(edgar=edgar_old)
+    res_old = runner.run_open_entries(
+        TR._args("open-entries", old_dir), client=broker_old.client(),
+        store=state.PairStore(str(old_dir)), today=TODAY, edgar=edgar_old,
+        universe_rows=uni_old)
+    edgar_new = MapEdgar(t={_cik("PEER")})
+    broker_new, uni_new, _ = _scene(edgar=edgar_new)
+    _build_prep(new_dir, broker_new, uni_new, edgar_new)
+    res_new = _run_fast(new_dir, broker_new, edgar_new)
+    assert _decisions(res_old, broker_old) == _decisions(res_new, broker_new)
+    assert res_new["opened"][0]["pair_id"] == "x226-20261218-DRO-PEER2"
+
+
+# ---------------------------------------------------------------------------
+# peer 8-K exclusion (t-1 and t), next eligible peer chosen
+# ---------------------------------------------------------------------------
+def test_peer_with_8k_on_t_minus_1_is_excluded_next_peer_chosen(tmp_path):
+    edgar = MapEdgar(t1={_cik("PEER")})
+    broker, uni, _ = _scene(edgar=edgar)
+    _build_prep(tmp_path, broker, uni, edgar)
+    res = _run_fast(tmp_path, broker, edgar)
+    assert res["opened"], res
+    assert res["opened"][0]["pair_id"] == "x226-20261218-DRO-PEER2"
+    assert [p["body"]["symbol"] for p in broker.order_posts()] == ["DRO", "PEER2"]
+
+
+def test_peer_with_8k_on_t_is_excluded_next_peer_chosen(tmp_path):
+    edgar = MapEdgar(t={_cik("PEER")})
+    broker, uni, _ = _scene(edgar=edgar)
+    _build_prep(tmp_path, broker, uni, edgar)
+    res = _run_fast(tmp_path, broker, edgar)
+    assert res["opened"], res
+    assert res["opened"][0]["pair_id"] == "x226-20261218-DRO-PEER2"
+
+
+def test_peer_8k_check_error_excludes_peer_fail_closed(tmp_path):
+    edgar = MapEdgar(errors={_cik("PEER")})
+    broker, uni, _ = _scene(edgar=edgar)
+    _build_prep(tmp_path, broker, uni, edgar)
+    res = _run_fast(tmp_path, broker, edgar)
+    assert res["opened"], res
+    assert res["opened"][0]["pair_id"] == "x226-20261218-DRO-PEER2"
+
+
+def test_old_path_peer_pool_excludes_8k_peer_too(tmp_path):
+    edgar = MapEdgar(t1={_cik("PEER")})
+    broker, uni, _ = _scene(edgar=edgar)
+    store = state.PairStore(str(tmp_path))
+    res = runner.run_open_entries(TR._args("open-entries", tmp_path),
+                                  client=broker.client(), store=store, today=TODAY,
+                                  edgar=edgar, universe_rows=uni)
+    assert res["opened"], res
+    assert res["opened"][0]["pair_id"] == "x226-20261218-DRO-PEER2"
+
+
+# ---------------------------------------------------------------------------
+# fast path mechanics: batched snapshots for the full pooled universe
+# ---------------------------------------------------------------------------
+def test_fast_path_snapshots_cover_sp500_and_sp400_in_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(prep, "SNAPSHOT_CHUNK", 2)
+    edgar = MapEdgar()
+    broker, uni, _ = _scene(edgar=edgar)
+    _build_prep(tmp_path, broker, uni, edgar)
+    broker.snapshot_calls = 0
+    res = _run_fast(tmp_path, broker, edgar)
+    assert res["opened"], res
+    # 4 pooled symbols / chunk 2 = 2 batched calls, never one per symbol
+    assert broker.snapshot_calls == 2
+    snap_calls = [c for c in broker.transport.calls
+                  if c["url"].endswith("/v2/stocks/snapshots")]
+    asked = {s for c in snap_calls for s in c["params"]["symbols"].split(",")}
+    assert asked == {"DRO", "OTHER", "PEER", "PEER2"}
+
+
+def test_fast_path_dry_run_places_no_orders(tmp_path):
+    broker, uni, edgar = _scene()
+    _build_prep(tmp_path, broker, uni, edgar)
+    res = _run_fast(tmp_path, broker, edgar, dry_run=True)
+    assert res["opened"] and res["opened"][0].get("dry_run") is True
+    assert broker.order_posts() == []
