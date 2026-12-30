@@ -163,11 +163,13 @@ class EdgarClient:
             pass
 
     def _get_json(self, url: str, cache_path: Path,
-                  today: Optional[date] = None) -> Any:
+                  today: Optional[date] = None, *,
+                  force_refresh: bool = False) -> Any:
         today = today or _utc_today(self._clock)
-        cached = self._read_cache(cache_path, today)
-        if cached is not None:
-            return cached
+        if not force_refresh:
+            cached = self._read_cache(cache_path, today)
+            if cached is not None:
+                return cached
         self._pace()
         try:
             text = self._fetch(url, self._agent)
@@ -207,20 +209,30 @@ class EdgarClient:
 
     # -- submissions -------------------------------------------------------
     def submissions(self, cik: str | int,
-                    today: Optional[date] = None) -> dict:
-        """Full submissions JSON for a CIK (cached by CIK + fetch date)."""
+                    today: Optional[date] = None, *,
+                    force_refresh: bool = False) -> dict:
+        """Full submissions JSON for a CIK (cached by CIK + fetch date).
+
+        ``force_refresh=True`` skips the cache and always re-fetches (used
+        only by the 9:31 ET 8-K re-check, which must not read the 08:30 ET
+        copy); the fresh payload is still written back to the cache.
+        """
         cik_str = _coerce_cik(cik)
         if cik_str is None:
             raise EdgarError(f"invalid CIK {cik!r}")
         url = SUBMISSIONS_URL.format(cik=int(cik_str))
-        raw = self._get_json(url, self._cache_path(f"CIK{cik_str}.json"), today)
+        raw = self._get_json(url, self._cache_path(f"CIK{cik_str}.json"), today,
+                             force_refresh=force_refresh)
         if not isinstance(raw, dict):
             raise EdgarError(f"submissions CIK{cik_str}: invalid JSON")
         return raw
 
     def filings_recent(self, cik: str | int,
-                       today: Optional[date] = None) -> dict:
-        recent = (self.submissions(cik, today).get("filings") or {}).get("recent")
+                       today: Optional[date] = None, *,
+                       force_refresh: bool = False) -> dict:
+        recent = (self.submissions(cik, today,
+                                   force_refresh=force_refresh)
+                  .get("filings") or {}).get("recent")
         if not isinstance(recent, dict):
             raise EdgarError("submissions: no filings.recent")
         return recent
@@ -237,13 +249,14 @@ class EdgarClient:
         return digits.zfill(4)[-4:]
 
     def has_recent_8k(self, cik: str | int, t_minus_1_date: str | date,
-                      t_date: str | date, today: Optional[date] = None) -> bool:
+                      t_date: str | date, today: Optional[date] = None, *,
+                      force_refresh: bool = False) -> bool:
         """True iff an 8-K or 8-K/A was filed on t-1 or t (dates as ISO/date)."""
         wanted = {_as_iso(t_minus_1_date), _as_iso(t_date)}
         wanted.discard(None)
         if not wanted:
             return False
-        recent = self.filings_recent(cik, today)
+        recent = self.filings_recent(cik, today, force_refresh=force_refresh)
         forms = recent.get("form") or []
         dates = recent.get("filingDate") or []
         for i, form in enumerate(forms):

@@ -9,6 +9,7 @@ reviewing the paths, and only for a PAPER deployment.
 |---|---|---|
 | `xdata226-paper-after-close.timer` | 16:15 | `after-close` |
 | `xdata226-paper-open-exits.timer`  | 09:30:15 | `open-exits` |
+| `xdata226-paper-premarket-prep.timer`| 08:30:00 | `prep` |
 | `xdata226-paper-open-entries.timer`| 09:31:00 | `open-entries` |
 
 Requirements:
