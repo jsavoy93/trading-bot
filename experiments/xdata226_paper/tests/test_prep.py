@@ -187,6 +187,7 @@ def test_prep_writes_cache_atomically_and_places_no_orders(tmp_path):
     for key in ("prev_close", "median_dollar_volume", "closes", "has_8k_t1",
                 "has_8k_t", "flags"):
         assert set(payload[key]) == set(payload["symbols"]), key
+    assert payload["prev_close_date"]["DRO"] == "2026-12-17"
     assert payload["peers"]["7372"] == ["DRO", "PEER", "PEER2"]
     assert payload["flags"]["PEER"] == {"shortable": True, "easy_to_borrow": True,
                                         "tradable": True}
@@ -410,3 +411,202 @@ def test_fast_path_dry_run_places_no_orders(tmp_path):
     res = _run_fast(tmp_path, broker, edgar, dry_run=True)
     assert res["opened"] and res["opened"][0].get("dry_run") is True
     assert broker.order_posts() == []
+
+
+# ---------------------------------------------------------------------------
+# Alpaca-realistic bars: pagination, start window, >= 20 bars per symbol
+# ---------------------------------------------------------------------------
+def test_bars_mock_ignores_default_start_but_explicit_window_returns_bars(tmp_path):
+    """The old mock hid the bug: no start -> Alpaca starts at today."""
+    broker, uni, edgar = _scene()
+    _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    for sym in payload["symbols"]:
+        assert len(payload["closes"][sym]) >= 20, (sym, len(payload["closes"][sym]))
+        assert payload["prev_close"][sym] is not None
+    calls = [c for c in broker.transport.calls if c["url"].endswith("/v2/stocks/bars")]
+    assert calls and all(c["params"].get("start") for c in calls)
+
+
+def test_prep_follows_bars_pagination(tmp_path):
+    broker, uni, edgar = _scene()
+    broker.page_limit = 10          # 4 symbols x 30 bars = 120 rows -> 12 pages
+    _build_prep(tmp_path, broker, uni, edgar)
+    assert broker.bar_calls > 1
+    payload = prep.load_prep(tmp_path, TODAY)
+    # 30 bars available in the fixture -> every one of them is returned
+    for sym in payload["symbols"]:
+        assert len(payload["closes"][sym]) == 30
+    tokens = [c["params"].get("page_token") for c in broker.transport.calls
+              if c["url"].endswith("/v2/stocks/bars")]
+    assert tokens[0] is None and any(tokens)
+
+
+# ---------------------------------------------------------------------------
+# prev_close date sanity (brief R0): stale bar is NOT used
+# ---------------------------------------------------------------------------
+def test_stale_prev_close_bar_is_refused_and_snapshot_fallback_used(tmp_path, caplog):
+    edgar = MapEdgar()
+    broker, uni, _ = _scene(edgar=edgar)
+    # Bars for DRO stop at 2026-12-16 (t-2) -> stale prev_close.
+    broker.bars_value["DRO"] = TR._bars(50.0, last="2026-12-16")
+    # Snapshot carries a t-1 dailyBar -> checked fallback value 49.0.
+    broker.snapshots_value["DRO"] = TR._snap(
+        48.25, 47.0, prev_date="2026-12-16", daily_date=T1, daily_close=49.0)
+    with caplog.at_level("INFO", logger="xdata226.runner"):
+        _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    assert payload["prev_close"]["DRO"] == 49.0
+    assert payload["prev_close_date"]["DRO"] == T1
+    assert any("dated 2026-12-16" in r.getMessage() for r in caplog.records)
+
+
+def test_stale_prev_close_bar_without_snapshot_t1_skips_symbol(tmp_path, caplog):
+    edgar = MapEdgar()
+    broker, uni, _ = _scene(edgar=edgar)
+    broker.bars_value["DRO"] = TR._bars(50.0, last="2026-12-16")
+    broker.snapshots_value["DRO"] = TR._snap(48.25, 47.0, prev_date="2026-12-16")
+    with caplog.at_level("INFO", logger="xdata226.runner"):
+        _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    assert payload["prev_close"]["DRO"] is None
+    assert payload["prev_close_date"]["DRO"] is None
+    assert any("unavailable" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# snapshot shapes: pre-open (prevDailyBar=t-2, dailyBar=t-1) vs post-open
+# ---------------------------------------------------------------------------
+def test_preopen_snapshot_shape_prev_close_from_t1_daily_bar(tmp_path):
+    edgar = MapEdgar()
+    broker, uni, _ = _scene(edgar=edgar)
+    broker.bars_value["DRO"] = []          # no bars at all -> snapshot path
+    broker.snapshots_value["DRO"] = TR._snap(
+        48.25, 47.0, prev_date="2026-12-16", daily_date=T1, daily_close=49.0)
+    _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    assert payload["prev_close"]["DRO"] == 49.0
+    assert payload["prev_close_date"]["DRO"] == T1
+
+
+def test_postopen_snapshot_shape_prev_close_from_prev_daily_bar(tmp_path):
+    edgar = MapEdgar()
+    broker, uni, _ = _scene(edgar=edgar)
+    broker.bars_value["DRO"] = []
+    broker.snapshots_value["DRO"] = TR._snap(48.25, 49.0, prev_date=T1)
+    _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    assert payload["prev_close"]["DRO"] == 49.0
+    assert payload["prev_close_date"]["DRO"] == T1
+
+
+# ---------------------------------------------------------------------------
+# _8k_flags_for fail-closed
+# ---------------------------------------------------------------------------
+def test_8k_flags_for_fail_closed_cases():
+    assert prep._8k_flags_for(None, _cik("DRO"), T1, "2026-12-18") == (True, True)
+    assert prep._8k_flags_for(MapEdgar(), None, T1, "2026-12-18") == (True, True)
+    assert prep._8k_flags_for(MapEdgar(errors={_cik("DRO")}), _cik("DRO"),
+                              T1, "2026-12-18") == (True, True)
+    assert prep._8k_flags_for(MapEdgar(), _cik("DRO"), T1, "2026-12-18") == (False, False)
+
+
+# ---------------------------------------------------------------------------
+# runner prev_close preference + 8-K recheck (brief R1)
+# ---------------------------------------------------------------------------
+def test_runner_prefers_snapshot_prev_daily_bar_over_prep(tmp_path):
+    broker, uni, edgar = _scene()
+    _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    # After the open prevDailyBar is t-1 (49.0); prep cached 50.0.
+    snaps = {"DRO": TR._snap(48.25, 49.0, prev_date=T1)}   # 48.25/49 -> -1.5%, closed
+    out = runner._fast_long_candidates(None, payload, snaps, today=TODAY, edgar=edgar)
+    assert out == []                      # live bar preferred: no stale-band entry
+    assert runner._live_prev_close(snaps["DRO"], prep.prep_inputs(payload, "DRO"),
+                                   TODAY) == 49.0
+    # a truly post-open snapshot (prevDailyBar t-1 = 50.0) -> in band
+    snaps2 = {"DRO": TR._snap(48.25, 50.0, prev_date=T1)}
+    out2 = runner._fast_long_candidates(None, payload, snaps2, today=TODAY, edgar=edgar)
+    assert out2 and out2[0].prev_close == 50.0
+
+
+def test_runner_preopen_snapshot_prev_daily_bar_is_t_minus_2(tmp_path):
+    """Pre-open: prevDailyBar is t-2, so the gap can be closed -> no candidate."""
+    broker, uni, edgar = _scene()
+    _build_prep(tmp_path, broker, uni, edgar)
+    payload = prep.load_prep(tmp_path, TODAY)
+    snaps = {"DRO": TR._snap(48.25, 47.0, prev_date="2026-12-16",
+                             daily_date=T1, daily_close=50.0),
+             "PEER": TR._snap(40.0 * 1.004, 40.0, prev_date="2026-12-16",
+                              daily_date=T1, daily_close=40.0),
+             "PEER2": TR._snap(30.0 * 1.02, 30.0, prev_date="2026-12-16",
+                               daily_date=T1, daily_close=30.0)}
+    out = runner._fast_long_candidates(None, payload, snaps, today=TODAY, edgar=edgar)
+    # live t-2 bar (47.0) gives -2.66% -> outside the -4..-3% band: no entry
+    assert out == []
+    assert runner._live_prev_close(snaps["DRO"], prep.prep_inputs(payload, "DRO"),
+                                   TODAY) == 47.0
+    # and a missing prevDailyBar falls back to the dated prep value (50.0)
+    assert runner._live_prev_close({}, prep.prep_inputs(payload, "DRO"), TODAY) == 50.0
+
+
+def _payload(symbols, *, prev_close, prev_close_date, has_8k_t1=None,
+             has_8k_t=None, sic4="7372"):
+    universe = [{"ticker": s, "indices": [], "cik": _cik(s), "sic4": sic4}
+                for s in symbols]
+    return prep.build_payload(
+        trading_date="2026-12-18", t_minus_1=T1, universe=universe,
+        prev_close=prev_close, prev_close_date=prev_close_date,
+        median_dollar_volume={s: 5e9 for s in symbols},
+        closes={s: [prev_close[s]] for s in symbols},
+        has_8k_t1=has_8k_t1 or {s: False for s in symbols},
+        has_8k_t=has_8k_t or {s: False for s in symbols},
+        flags={s: {"shortable": True, "easy_to_borrow": True, "tradable": True}
+               for s in symbols})
+
+
+def test_runner_refuses_stale_prep_prev_close_when_snapshot_missing():
+    payload = _payload(["DRO", "PEER"],
+                       prev_close={"DRO": 50.0, "PEER": 40.0},
+                       prev_close_date={"DRO": "2026-12-16", "PEER": "2026-12-16"})
+    snaps = {"DRO": {"latestTrade": {"p": 48.25}},       # no prevDailyBar
+             "PEER": {"latestTrade": {"p": 40.2}}}
+    assert runner._fast_long_candidates(None, payload, snaps, today=TODAY,
+                                        edgar=MapEdgar()) == []
+    assert runner._fast_peer_pool(payload, snaps, "DRO", "7372", today=TODAY,
+                                  edgar=MapEdgar()) == []
+
+
+def test_runner_falls_back_to_dated_prep_prev_close_when_snapshot_missing():
+    payload = _payload(["DRO"], prev_close={"DRO": 49.0},
+                       prev_close_date={"DRO": T1})
+    snaps = {"DRO": {"latestTrade": {"p": 48.25}}}
+
+
+def test_8k_recheck_forced_fresh_and_window_t_minus_1_to_t():
+    edgar = MapEdgar()
+    assert runner._fast_8k_recheck(edgar, "DRO", _cik("DRO"), TODAY) is False
+    assert edgar.asked[-1] == (_cik("DRO"), T1, "2026-12-18")
+    assert edgar.kwargs[-1] == {"force_refresh": True}
+
+
+def test_8k_recheck_fail_closed():
+    assert runner._fast_8k_recheck(None, "DRO", _cik("DRO"), TODAY) is True
+    assert runner._fast_8k_recheck(MapEdgar(), "DRO", None, TODAY) is True
+    assert runner._fast_8k_recheck(MapEdgar(errors={_cik("DRO")}), "DRO",
+                                   _cik("DRO"), TODAY) is True
+
+
+def test_peer_pool_excludes_peer_with_8k_t_from_prep():
+    payload = _payload(["DRO", "PEER", "PEER2"],
+                       prev_close={"DRO": 50.0, "PEER": 40.0, "PEER2": 30.0},
+                       prev_close_date={"DRO": T1, "PEER": T1, "PEER2": T1},
+                       has_8k_t={"PEER": True})
+    snaps = {"DRO": TR._snap(48.25, 50.0, prev_date=T1),
+             "PEER": TR._snap(40.2, 40.0, prev_date=T1),
+             "PEER2": TR._snap(30.6, 30.0, prev_date=T1)}
+    peers = runner._fast_peer_pool(payload, snaps, "DRO", "7372", today=TODAY,
+                                   edgar=MapEdgar())
+    by_sym = {p.symbol: p for p in peers}
+    assert by_sym["PEER"].has_recent_8k is True
+    assert by_sym["PEER2"].has_recent_8k is False
