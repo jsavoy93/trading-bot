@@ -158,8 +158,9 @@ def test_prep_writes_cache_atomically_and_places_no_orders(tmp_path):
                                         "tradable": True}
     row = [r for r in payload["universe"] if r["ticker"] == "DRO"][0]
     assert row["cik"] == _cik("DRO") and row["sic4"] == "7372"
-    # batched: one snapshot call + one multi-bars call for the whole universe
-    assert broker.snapshot_calls == 1 and broker.bar_calls == 1
+    # batched: ONE multi-bars call for the whole universe; no snapshot calls
+    # (prev_close comes from the completed daily bars, not the snapshot)
+    assert broker.bar_calls == 1 and broker.snapshot_calls == 0
 
 
 def test_prep_records_8k_t1_and_t_flags(tmp_path):

@@ -129,15 +129,32 @@ def _args(command, state_dir, **over):
     return base
 
 
-def _snap(open_price, prev_close):
-    return {"latestTrade": {"p": open_price}, "minuteBar": {"c": open_price},
-            "prevDailyBar": {"c": prev_close}}
+def _snap(open_price, prev_close, *, prev_date=None, daily_date=None,
+          daily_close=None):
+    """Snapshot; ``prevDailyBar``/``dailyBar`` optionally carry a ``t`` date."""
+    out = {"latestTrade": {"p": open_price}, "minuteBar": {"c": open_price},
+           "prevDailyBar": {"c": prev_close}}
+    if prev_date is not None:
+        out["prevDailyBar"]["t"] = f"{prev_date}T00:00:00Z"
+    if daily_date is not None:
+        out["dailyBar"] = {"c": daily_close if daily_close is not None else prev_close,
+                           "t": f"{daily_date}T00:00:00Z"}
+    return out
 
 
-def _bars(price, volume=2_000_000):
-    """30 daily bars: 20d median dollar volume comfortably above $5M."""
-    return [{"c": price, "v": volume, "o": price, "h": price, "l": price}
-            for _ in range(30)]
+def _bars(price, volume=2_000_000, *, days=30, last="2026-12-17"):
+    """Daily bars ending on ``last`` (inclusive), oldest first, dated."""
+    import datetime as _d
+    end = _d.date.fromisoformat(str(last))
+    stamps = []
+    cur = end
+    while len(stamps) < days:
+        if cur.weekday() < 5:
+            stamps.append(cur)
+        cur = cur - _d.timedelta(days=1)
+    stamps.reverse()
+    return [{"t": f"{d.isoformat()}T04:00:00Z", "c": price, "v": volume,
+             "o": price, "h": price, "l": price} for d in stamps]
 
 
 def _uni(symbol, indices, sic4="1234", cik=None):

@@ -38,7 +38,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from . import universes
 
-SCHEMA = 1
+SCHEMA = 2
 PREP_SUBDIR = Path("cache") / "prep"
 PREP_PREFIX = "prep-"
 PREP_SUFFIX = ".json"
@@ -85,7 +85,8 @@ def build_payload(*, trading_date: str, t_minus_1: str,
                   closes: Mapping[str, Sequence[float]] = None,
                   has_8k_t1: Mapping[str, bool] = None,
                   has_8k_t: Mapping[str, bool] = None,
-                  flags: Mapping[str, Mapping[str, Any]] = None) -> dict:
+                  flags: Mapping[str, Mapping[str, Any]] = None,
+                  prev_close_date: Mapping[str, str] = None) -> dict:
     """Assemble the prep payload (pure; no IO)."""
     symbols = sorted({str(row["ticker"]) for row in universe if row.get("ticker")})
     peers: dict[str, list[str]] = {}
@@ -104,6 +105,8 @@ def build_payload(*, trading_date: str, t_minus_1: str,
         "symbols": symbols,
         "universe": [dict(row) for row in universe],
         "prev_close": {s: (prev_close or {}).get(s) for s in symbols},
+        "prev_close_date": {s: ((prev_close_date or {}).get(s) or None)
+                            for s in symbols},
         "median_dollar_volume": {s: (median_dollar_volume or {}).get(s) for s in symbols},
         "closes": {s: list((closes or {}).get(s) or []) for s in symbols},
         "has_8k_t1": {s: bool((has_8k_t1 or {}).get(s, False)) for s in symbols},
@@ -185,6 +188,7 @@ def prep_inputs(payload: Mapping[str, Any], symbol: str) -> dict:
     sym = str(symbol).strip().upper()
     return {
         "prev_close": _opt_float((payload.get("prev_close") or {}).get(sym)),
+        "prev_close_date": ((payload.get("prev_close_date") or {}).get(sym) or None),
         "median_dollar_volume": _opt_float(
             (payload.get("median_dollar_volume") or {}).get(sym)),
         "closes": [float(c) for c in ((payload.get("closes") or {}).get(sym) or ())
@@ -260,24 +264,98 @@ def _snap_open(snap: Mapping[str, Any]) -> Optional[float]:
     return _opt_float(price)
 
 
-def _snap_prev_close(snap: Mapping[str, Any]) -> Optional[float]:
+def _bar_day(bar: Mapping[str, Any]) -> Optional[date]:
+    """Calendar date of a daily bar's ``t`` timestamp (None if unparseable)."""
+    raw = str((bar or {}).get("t") or "").strip()[:10]
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _last_completed_bar(bars: Sequence[Mapping[str, Any]], *,
+                        today: date) -> Optional[Mapping[str, Any]]:
+    """Latest daily bar dated strictly before ``today`` (None if none)."""
+    best: Optional[Mapping[str, Any]] = None
+    best_day: Optional[date] = None
+    for bar in bars or ():
+        if not isinstance(bar, Mapping):
+            continue
+        day = _bar_day(bar)
+        if day is None or day >= today:
+            continue
+        if best_day is None or day > best_day:
+            best, best_day = bar, day
+    return best
+
+
+def _expected_prev_trading_day(today: date) -> date:
+    """Last weekday strictly before ``today`` (holidays are not modelled)."""
+    d = today - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def _snap_prev_close_checked(snap: Mapping[str, Any], *, t1: date) -> Optional[float]:
+    """Prev close from a snapshot ONLY when the bar's date is t-1.
+
+    Pre-open the snapshot's ``prevDailyBar`` is t-2 while ``dailyBar`` is
+    t-1; after the open ``prevDailyBar`` is t-1.  The bar whose date is t-1
+    is used; if neither bar is dated t-1 the value is refused (None).
+    """
     if not isinstance(snap, Mapping):
         return None
-    return _opt_float((snap.get("prevDailyBar") or {}).get("c"))
+    for key in ("dailyBar", "prevDailyBar"):
+        bar = snap.get(key) or {}
+        if not isinstance(bar, Mapping):
+            continue
+        day = _bar_day(bar)
+        if day is not None and day == t1:
+            value = _opt_float(bar.get("c"))
+            if value is not None:
+                return value
+    return None
 
 
-def _8k_flags_for(edgar: Any, cik: Optional[str], t1: str, t0: str) -> tuple[bool, bool]:
-    """(has_8k on t-1, has_8k on t) for one CIK; False on any error."""
-    if edgar is None or not cik:
-        return False, False
+def _prev_close_from_bars(bars: Sequence[Mapping[str, Any]], *,
+                          today: date) -> tuple[Optional[float], Optional[str]]:
+    """(prev_close, date_iso) from the last completed daily bar < today."""
+    bar = _last_completed_bar(bars, today=today)
+    if bar is None:
+        return None, None
+    return _opt_float(bar.get("c")), _bar_day(bar).isoformat()
+
+
+def _8k_flags_for(edgar: Any, cik: Optional[str], t1: str, t0: str,
+                  *, log: Optional[Callable[[str], None]] = None) -> tuple[bool, bool]:
+    """(has_8k on t-1, has_8k on t) for one CIK.
+
+    FAIL CLOSED: no EDGAR client, no CIK, or any EDGAR error means
+    ``(True, True)`` -- the name is treated as having an 8-K and excluded.
+    """
+    def _log(msg: str) -> None:
+        if log is not None:
+            log(msg)
+
+    if edgar is None:
+        _log("prep: 8-K check unavailable (no EDGAR client); failing closed")
+        return True, True
+    if not cik:
+        _log("prep: 8-K check unavailable (no CIK); failing closed")
+        return True, True
     try:
         has_t1 = bool(edgar.has_recent_8k(cik, t1, t1))
-    except Exception:
-        has_t1 = False
+    except Exception as exc:
+        _log(f"prep: 8-K check t-1 failed for CIK {cik}: {exc}; failing closed")
+        has_t1 = True
     try:
         has_t = bool(edgar.has_recent_8k(cik, t0, t0))
-    except Exception:
-        has_t = False
+    except Exception as exc:
+        _log(f"prep: 8-K check t failed for CIK {cik}: {exc}; failing closed")
+        has_t = True
     return has_t1, has_t
 
 
@@ -312,20 +390,11 @@ def build_prep_payload(client: Any, state_dir: str | os.PathLike, *,
     symbols = sorted({row["ticker"] for row in universe})
     _log(f"prep: stage universe {len(symbols)} symbols {time.monotonic() - t0:.2f}s")
 
-    # -- stage: previous close (one batched snapshot call per chunk) ------
-    t_stage = time.monotonic()
-    prev_close: dict[str, Optional[float]] = {}
-    for chunk in _chunks(symbols, SNAPSHOT_CHUNK):
-        try:
-            snaps = client.snapshots(chunk) or {}
-        except Exception as exc:
-            _log(f"prep: snapshot chunk failed ({len(chunk)} symbols): {exc}")
-            snaps = {}
-        for sym in chunk:
-            prev_close[sym] = _snap_prev_close(snaps.get(sym) or {})
-    _log(f"prep: stage prev_close {len(symbols)} symbols {time.monotonic() - t_stage:.2f}s")
-
-    # -- stage: daily bars (median dollar volume + closes for ATR20) -----
+    # -- stage: daily bars (median dollar volume + closes + prev_close) ---
+    # Bars are fetched ONCE, with an explicit start/end and pagination, and
+    # only completed bars (date < today) are kept.  prev_close comes from the
+    # last completed bar whose date is t-1 (the snapshot's prevDailyBar is
+    # t-2 before the open, so it is only a fallback when it is dated t-1).
     t_stage = time.monotonic()
     bars_by_symbol: dict[str, list] = {}
     multi_bars = getattr(client, "daily_bars_multi", None)
@@ -348,13 +417,47 @@ def build_prep_payload(client: Any, state_dir: str | os.PathLike, *,
     closes = {s: _closes(bars_by_symbol.get(s) or []) for s in symbols}
     _log(f"prep: stage bars {len(symbols)} symbols {time.monotonic() - t_stage:.2f}s")
 
+    # -- stage: previous close sanity check (date of the bar used) --------
+    t_stage = time.monotonic()
+    prev_close: dict[str, Optional[float]] = {}
+    prev_close_date: dict[str, Optional[str]] = {}
+    for sym in symbols:
+        value, when = _prev_close_from_bars(bars_by_symbol.get(sym) or [],
+                                            today=today)
+        prev_close[sym] = value
+        prev_close_date[sym] = when
+        if when is not None and when != t1_iso:
+            _log(f"prep: prev_close for {sym} is dated {when}, expected "
+                 f"{t1_iso} (holiday/short week?); using it as the last "
+                 f"completed bar before {t0_iso}")
+        elif when is None:
+            # bars missing/unusable -> last chance: snapshot bar dated t-1
+            fallback = None
+            for snap_chunk in _chunks([sym], SNAPSHOT_CHUNK):
+                try:
+                    snap = (client.snapshots(snap_chunk) or {}).get(sym) or {}
+                except Exception as exc:
+                    _log(f"prep: snapshot fallback failed for {sym}: {exc}")
+                    snap = {}
+                fallback = _snap_prev_close_checked(snap, t1=t1_date)
+            if fallback is not None:
+                _log(f"prep: prev_close for {sym} from snapshot bar dated "
+                     f"{t1_iso} (no usable daily bars)")
+                prev_close[sym] = fallback
+                prev_close_date[sym] = t1_iso
+            else:
+                _log(f"prep: prev_close for {sym} unavailable "
+                     f"(no bar dated {t1_iso}); symbol will be skipped")
+    _log(f"prep: stage prev_close {len(symbols)} symbols {time.monotonic() - t_stage:.2f}s")
+
     # -- stage: 8-K flags for t-1 and t (EDGAR, cached, per CIK) ---------
     t_stage = time.monotonic()
     has_8k_t1: dict[str, bool] = {}
     has_8k_t: dict[str, bool] = {}
     for row in universe:
         sym = row["ticker"]
-        a, b = _8k_flags_for(edgar, row.get("cik"), t1_iso, t0_iso)
+        a, b = _8k_flags_for(edgar, row.get("cik"), t1_iso, t0_iso,
+                             log=_log)
         has_8k_t1[sym] = a
         has_8k_t[sym] = b
     _log(f"prep: stage edgar_8k {len(universe)} ciks {time.monotonic() - t_stage:.2f}s")
@@ -391,6 +494,7 @@ def build_prep_payload(client: Any, state_dir: str | os.PathLike, *,
         trading_date=t0_iso, t_minus_1=t1_iso,
         universe=universe, prev_close=prev_close,
         median_dollar_volume=median_dv, closes=closes,
-        has_8k_t1=has_8k_t1, has_8k_t=has_8k_t, flags=flags)
+        has_8k_t1=has_8k_t1, has_8k_t=has_8k_t, flags=flags,
+        prev_close_date=prev_close_date)
     _log(f"prep: total {time.monotonic() - t0:.2f}s")
     return payload

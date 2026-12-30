@@ -41,10 +41,12 @@ from __future__ import annotations
 import json
 import os
 import time
+import calendar
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 # ---------------------------------------------------------------------------
@@ -65,6 +67,12 @@ FORBIDDEN_TIME_IN_FORCE = ("opg", "cls", "gtc", "ioc", "fok")
 
 _FEED_ENV = "X226_DATA_FEED"
 DEFAULT_FEED = "sip"             # intended production default (needs a SIP plan)
+
+# /v2/stocks/bars: ``limit`` is a TOTAL across symbols and ``start``
+# defaults to the beginning of today when omitted -> always send both.
+BARS_LOOKBACK_CALENDAR_DAYS = 75      # +70 calendar days > 100 sessions
+BARS_PAGE_LIMIT = 10000               # max bars per page (cross-symbol)
+BARS_MAX_PAGES = 100                  # hard stop for a token loop
 
 DEFAULT_PAIR_TIMEOUT_S = 30.0
 DEFAULT_POLL_INTERVAL_S = 1.0
@@ -441,45 +449,100 @@ class AlpacaPaperClient:
             return float(bar["c"])
         return None
 
+    # -- daily bars --------------------------------------------------------
+    def _bars_window(self, days: int, end: Optional[str]) -> tuple[str, str]:
+        """(start, end) for a daily-bars request: ``days`` completed bars.
+
+        ``end`` is STRICTLY before today (Alpaca's ``end`` is inclusive at
+        day granularity) so only completed daily bars are returned, and
+        ``start`` is well before the requested window (``limit`` is a
+        cross-symbol TOTAL cap, so the window, not the limit, bounds the
+        history).
+        """
+        if end is not None:
+            raw = str(end).strip()
+            try:
+                end_day = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+            except ValueError:
+                raise AlpacaDataError(
+                    f"bars end must be YYYY-MM-DD (got {end!r})")
+        else:
+            end_day = date.today() - timedelta(days=1)
+        # generous calendar lookback (145 calendar days >= ~100 trading days)
+        start_day = end_day - timedelta(
+            days=max(int(days) * 2, BARS_LOOKBACK_CALENDAR_DAYS) + 70)
+        return start_day.isoformat(), end_day.isoformat()
+
+    def _bars_pages(self, symbols: Sequence[str], *, start: str,
+                    end: str) -> dict[str, list[dict]]:
+        """One /v2/stocks/bars query, following ``next_page_token``."""
+        wanted = [str(s).strip().upper() for s in symbols if str(s).strip()]
+        out: dict[str, list[dict]] = {sym: [] for sym in wanted}
+        token: Optional[str] = None
+        for _ in range(BARS_MAX_PAGES):
+            params = self._data_params({
+                "symbols": ",".join(wanted),
+                "timeframe": "1Day",
+                "start": start,
+                "end": end,
+                "limit": BARS_PAGE_LIMIT,
+                "adjustment": "raw",
+                "page_token": token,
+            })
+            page = self._data_get("/v2/stocks/bars", params) or {}
+            bars = page.get("bars") or {}
+            if isinstance(bars, dict):
+                for sym in wanted:
+                    got = bars.get(sym) or []
+                    if isinstance(got, list):
+                        out[sym].extend(got)
+            token = page.get("next_page_token")
+            if not token:
+                break
+        else:
+            raise AlpacaDataError(
+                f"bars pagination exceeded {BARS_MAX_PAGES} pages")
+        return out
+
+    def _trim_days(self, bars: Sequence[Mapping[str, Any]], days: int,
+                   end: str) -> list[dict]:
+        """Keep completed bars (date <= end), last ``days``, oldest first."""
+        keep = [dict(b) for b in (bars or ())
+                if str(b.get("t") or "")[:10] and str(b.get("t"))[:10] <= end]
+        keep.sort(key=lambda b: str(b.get("t")))
+        return keep[-max(int(days), 1):]
+
     def daily_bars(self, symbol: str, *, days: int = 30,
                    end: Optional[str] = None) -> list[dict]:
-        """Last ``days`` daily bars (oldest first) from /v2/stocks/bars."""
-        params = self._data_params({
-            "symbols": str(symbol).strip().upper(),
-            "timeframe": "1Day",
-            "limit": int(days),
-            "end": end,
-            "adjustment": "raw",
-        })
-        page = self._data_get("/v2/stocks/bars", params)
-        bars = ((page or {}).get("bars") or {}).get(str(symbol).upper(), [])
-        return bars if isinstance(bars, list) else []
+        """Last ``days`` completed daily bars (oldest first) via pagination.
+
+        ``start``/``end`` are always sent; ``limit`` is 10000 per page and
+        ``next_page_token`` is followed until exhausted; the result is then
+        trimmed to the last ``days`` bars.
+        """
+        sym = str(symbol).strip().upper()
+        if not sym:
+            return []
+        start, end_iso = self._bars_window(days, end)
+        got = self._bars_pages([sym], start=start, end=end_iso)
+        return self._trim_days(got.get(sym) or [], days, end_iso)
 
     def daily_bars_multi(self, symbols: Sequence[str], *, days: int = 30,
                          end: Optional[str] = None) -> dict:
         """ADDITIVE batched helper: multi-symbol /v2/stocks/bars.
 
-        One request per call (the caller chunks); returns
-        ``{SYMBOL: [bar, ...]}``.  Symbols with no bars map to ``[]``.
-        Same params/semantics as ``daily_bars`` (one day per symbol, oldest
-        first, ``adjustment=raw``).
+        Same request semantics as ``daily_bars`` (explicit ``start``/``end``,
+        ``limit=10000``, ``next_page_token`` followed), trimmed per symbol to
+        the last ``days`` completed bars, oldest first, ``adjustment=raw``.
+        Symbols with no bars map to ``[]``.
         """
         syms = [str(s).strip().upper() for s in symbols if str(s).strip()]
         if not syms:
             return {}
-        page = self._data_get("/v2/stocks/bars", self._data_params({
-            "symbols": ",".join(syms),
-            "timeframe": "1Day",
-            "limit": int(days),
-            "end": end,
-            "adjustment": "raw",
-        }))
-        bars = (page or {}).get("bars") or {}
-        out: dict = {}
-        for sym in syms:
-            got = bars.get(sym) or []
-            out[sym] = got if isinstance(got, list) else []
-        return out
+        start, end_iso = self._bars_window(days, end)
+        got = self._bars_pages(syms, start=start, end=end_iso)
+        return {sym: self._trim_days(got.get(sym) or [], days, end_iso)
+                for sym in syms}
 
     def assets_list(self) -> dict:
         """ADDITIVE helper: /v2/assets -> {SYMBOL: asset} (active assets).
