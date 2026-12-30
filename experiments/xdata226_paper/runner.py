@@ -39,11 +39,13 @@ import argparse
 import datetime as _dt
 import logging
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from . import alpaca_client as A
+from . import prep as prep_mod
 from . import sizing, state, strategy, universes
 from .edgar import EdgarClient
 
@@ -52,13 +54,15 @@ log = logging.getLogger("xdata226.runner")
 AFTER_CLOSE = "after-close"
 OPEN_EXITS = "open-exits"
 OPEN_ENTRIES = "open-entries"
-SUBCOMMANDS = (AFTER_CLOSE, OPEN_EXITS, OPEN_ENTRIES)
+PREP = "prep"
+SUBCOMMANDS = (AFTER_CLOSE, OPEN_EXITS, OPEN_ENTRIES, PREP)
 
 #: Schedules the systemd templates under ``systemd/`` are built from.
 SCHEDULES = {
     AFTER_CLOSE: "16:15 America/New_York (weekdays)",
     OPEN_EXITS: "09:30:15 America/New_York (weekdays)",
     OPEN_ENTRIES: "09:31:00 America/New_York (weekdays)",
+    PREP: "08:30:00 America/New_York (weekdays)",
 }
 
 
@@ -402,6 +406,234 @@ def _existing_orders(rec: state.PairRecord) -> bool:
     return bool(orders)
 
 
+# ---------------------------------------------------------------------------
+# open-entries -- FAST path (reads today's prep cache; never the slow scan)
+# ---------------------------------------------------------------------------
+def _log_stage(stage: str, started: float) -> None:
+    log.info("open-entries: stage %s finished in %.2fs", stage, time.monotonic() - started)
+
+
+def _fast_long_candidates(client: Any, payload: dict, snapshots: dict) -> list[_Candidate]:
+    """Long candidates from the prep cache + today's batched snapshots."""
+    universe_rows = prep_mod.universe_rows_from_payload(payload)
+    sp400 = [u for u in universe_rows if u.in_index(universes.SP400)]
+    out: list[_Candidate] = []
+    for rec in sp400:
+        sym = rec.ticker
+        snap = (snapshots or {}).get(sym) or {}
+        open_price = (snap.get("latestTrade") or {}).get("p")
+        if open_price is None:
+            open_price = (snap.get("minuteBar") or {}).get("c")
+        pre = prep_mod.prep_inputs(payload, sym)
+        prev_close = pre["prev_close"]
+        if prev_close is None:
+            prev_close = (snap.get("prevDailyBar") or {}).get("c")
+        if open_price is None or prev_close is None:
+            continue
+        gap = _gap(float(open_price), float(prev_close))
+        if gap is None or not strategy.in_long_gap_window(gap):
+            continue
+        has_8k = bool(pre["has_8k_t1"]) or bool(pre["has_8k_t"])
+        ok = strategy.is_long_candidate(
+            is_sp400=True, open_price=float(open_price), prev_close=float(prev_close),
+            median_dollar_volume=pre["median_dollar_volume"], has_recent_8k=has_8k)
+        if not ok:
+            continue
+        out.append(_Candidate(sym, rec.cik, rec.sic4, float(open_price),
+                              float(prev_close), float(gap)))
+    return out
+
+
+def _fast_peer_pool(payload: dict, snapshots: dict, long_symbol: str,
+                    long_sic4: str) -> list[strategy.ShortPeerCandidate]:
+    """Same-SIC4 peer candidates from the prep cache + today's snapshots."""
+    out: list[strategy.ShortPeerCandidate] = []
+    for sym in prep_mod.peer_candidates(payload, long_symbol, long_sic4):
+        snap = (snapshots or {}).get(sym) or {}
+        open_price = (snap.get("latestTrade") or {}).get("p")
+        if open_price is None:
+            open_price = (snap.get("minuteBar") or {}).get("c")
+        pre = prep_mod.prep_inputs(payload, sym)
+        prev_close = pre["prev_close"]
+        if prev_close is None:
+            prev_close = (snap.get("prevDailyBar") or {}).get("c")
+        if open_price is None or prev_close is None:
+            continue
+        gap = _gap(float(open_price), float(prev_close))
+        if gap is None:
+            continue
+        out.append(strategy.ShortPeerCandidate(
+            symbol=sym, sic4=str(long_sic4), gap=float(gap), prev_close=float(prev_close),
+            median_dollar_volume=float(pre["median_dollar_volume"] or 0.0),
+            has_recent_8k=False, shortable=bool(pre["shortable"]),
+            easy_to_borrow=bool(pre["easy_to_borrow"])))
+    return out
+
+
+def _fast_8k_recheck(edgar: Optional[EdgarClient], symbol: str, cik: Optional[str],
+                     today: _dt.date) -> bool:
+    """Fail-closed re-check of 8-K/8-K-A filings dated today (t) for one symbol."""
+    if edgar is None or not cik:
+        return False
+    try:
+        return bool(edgar.has_recent_8k(cik, _iso(today), _iso(today)))
+    except Exception as exc:
+        log.warning("open-entries: EDGAR 8-K re-check failed for %s: %s", symbol, exc)
+        return True                    # fail closed: no entry when the check errors
+
+
+def _fail_open_entries(results: dict) -> dict:
+    return {"skipped": [], "error": "prep_cache_unavailable", "prep": results}
+
+
+def run_open_entries_fast(args: argparse.Namespace, *, client: Any, store: state.PairStore,
+                          today: _dt.date, edgar: Optional[EdgarClient]) -> dict:
+    """Prep-cache entry scan.  Missing/stale/corrupt cache => skip, no trades."""
+    started = time.monotonic()
+    stage = time.monotonic()
+    try:
+        payload = prep_mod.load_prep(str(args.state_dir), today)
+    except prep_mod.PrepCacheError as exc:
+        log.warning("open-entries: prep cache missing/stale for %s; skipping entries (%s)",
+                    _iso(today), exc)
+        return {"candidates": 0, "opened": [], "skipped": [],
+                "prep": {"skipped": True, "reason": str(exc)},
+                "elapsed_s": time.monotonic() - started}
+    _log_stage("prep_load", stage)
+
+    stage = time.monotonic()
+    universe_rows = prep_mod.universe_rows_from_payload(payload)
+    sp400 = sorted(u.ticker for u in universe_rows if u.in_index(universes.SP400))
+    try:
+        snaps = client.snapshots(sp400) if sp400 else {}
+    except Exception as exc:
+        log.warning("open-entries: snapshot fetch failed: %s", exc)
+        snaps = {}
+    _log_stage("snapshots", stage)
+
+    stage = time.monotonic()
+    candidates = _fast_long_candidates(client, payload, snaps)
+    _log_stage("long_scan", stage)
+
+    summary: dict[str, Any] = {"candidates": len(candidates), "opened": [], "skipped": []}
+    if not candidates:
+        log.info("open-entries: fast path total %.2fs (candidates=0)",
+                 time.monotonic() - started)
+        summary["elapsed_s"] = time.monotonic() - started
+        return summary
+    try:
+        live_positions = client.positions()
+        open_orders = client.open_orders()
+    except Exception as exc:
+        log.warning("open-entries: position/order fetch failed: %s", exc)
+        summary["error"] = str(exc)
+        summary["elapsed_s"] = time.monotonic() - started
+        return summary
+    open_syms = _open_pair_symbols(store)
+    equity = None
+    for cand in candidates:
+        if not sizing.can_open_new_pair(store.open_pair_count(), args.max_pairs):
+            summary["skipped"].append({"symbol": cand.symbol, "reason": "max_pairs"})
+            continue
+        if equity is None:
+            try:
+                equity = float(client.equity())
+            except Exception as exc:
+                log.warning("open-entries: equity fetch failed: %s", exc)
+                summary["error"] = str(exc)
+                break
+        peers = _fast_peer_pool(payload, snaps, cand.symbol, cand.sic4 or "")
+        if not peers:
+            summary["skipped"].append({"symbol": cand.symbol, "reason": "no_peer"})
+            continue
+        peer = strategy.select_short_peer(peers, long_symbol=cand.symbol,
+                                         long_sic4=cand.sic4 or "")
+        if peer is None:
+            summary["skipped"].append({"symbol": cand.symbol, "reason": "no_peer"})
+            continue
+        # Fail-closed 8-K re-check for filings dated t (candidates only).
+        if _fast_8k_recheck(edgar, cand.symbol, cand.cik, today):
+            summary["skipped"].append({"symbol": cand.symbol, "reason": "has_8k_today"})
+            continue
+        if _fast_8k_recheck(edgar, peer.symbol, _cik_for(payload, peer.symbol), today):
+            summary["skipped"].append({"symbol": peer.symbol, "reason": "has_8k_today"})
+            continue
+        directions = {cand.symbol: "buy", peer.symbol: "sell"}
+        surviving, skips = A.collision_guard(
+            [cand.symbol, peer.symbol], live_positions=live_positions,
+            open_orders=open_orders, open_pair_symbols=open_syms, directions=directions)
+        for skip in skips:
+            summary["skipped"].append({"symbol": skip.symbol, "reason": skip.reason})
+        if set(surviving) != {cand.symbol, peer.symbol}:
+            continue
+        pair_id = f"x226-{today.strftime('%Y%m%d')}-{cand.symbol}-{peer.symbol}"
+        peer_open = peer.prev_close * (1.0 + peer.gap)
+        sizing_result = sizing.size_pair(equity=equity, long_price=cand.open_price,
+                                         short_price=peer_open,
+                                         leg_pct=float(args.leg_pct))
+        if not sizing_result.ok:
+            summary["skipped"].append({"symbol": cand.symbol, "reason": sizing_result.reason})
+            continue
+        if args.dry_run:
+            log.info("open-entries: DRY-RUN would open %s (long %s x%s, short %s x%s)",
+                     pair_id, cand.symbol, sizing_result.long.shares,
+                     peer.symbol, sizing_result.short.shares)
+            summary["opened"].append({"pair_id": pair_id, "dry_run": True})
+            open_syms.update({cand.symbol, peer.symbol})
+            continue
+        exec_res = A.execute_pair(client, pair_id, cand.symbol, int(sizing_result.long.shares),
+                                  peer.symbol, int(sizing_result.short.shares))
+        if exec_res.outcome != "both_filled":
+            log.warning("open-entries: %s outcome=%s (%s)", pair_id, exec_res.outcome,
+                        exec_res.reason or exec_res.error)
+            summary["skipped"].append({"symbol": cand.symbol,
+                                       "reason": f"execution_{exec_res.outcome}"})
+            continue
+        spread_atr = _entry_spread_atr_from_prep(payload, cand.symbol, peer.symbol)
+        if spread_atr is None:
+            spread_atr = 0.0
+        rec = state.new_pair_record(
+            pair_id=pair_id, long_symbol=cand.symbol, short_symbol=peer.symbol,
+            long_shares=int(sizing_result.long.shares),
+            short_shares=int(sizing_result.short.shares),
+            entry_price_long=cand.open_price, entry_price_short=peer_open,
+            entry_date=_iso(today), initial_gap_long=cand.gap, spread_atr20=spread_atr)
+        rec.extra = {"orders": {"long": exec_res.long_order, "short": exec_res.short_order},
+                     "gap_short": peer.gap}
+        store.save(rec)
+        summary["opened"].append({"pair_id": pair_id})
+        open_syms.update({cand.symbol, peer.symbol})
+        log.info("open-entries: opened %s", pair_id)
+    summary["elapsed_s"] = time.monotonic() - started
+    log.info("open-entries: fast path total %.2fs (candidates=%d opened=%d)",
+             summary["elapsed_s"], len(candidates), len(summary["opened"]))
+    return summary
+
+
+def _cik_for(payload: dict, symbol: str) -> Optional[str]:
+    sym = str(symbol).strip().upper()
+    for row in payload.get("universe") or ():
+        if str(row.get("ticker") or "").upper() == sym:
+            return row.get("cik")
+    return None
+
+
+def _entry_spread_atr_from_prep(payload: dict, long_symbol: str,
+                                short_symbol: str) -> Optional[float]:
+    """spread_atr20 from cached daily closes (same math as _entry_spread_atr)."""
+    lc = prep_mod.prep_inputs(payload, long_symbol)["closes"]
+    sc = prep_mod.prep_inputs(payload, short_symbol)["closes"]
+    n = min(len(lc), len(sc)) - 1
+    if n < strategy.MIN_HISTORY_DAYS:
+        return None
+    returns = []
+    for i in range(n - strategy.SPREAD_ATR_DAYS, n):
+        if lc[i] <= 0 or sc[i] <= 0:
+            return None
+        returns.append(strategy.spread_return(lc[i + 1], lc[i], sc[i + 1], sc[i]))
+    return strategy.spread_atr20(returns)
+
+
 def run_open_entries(args: argparse.Namespace, *, client: Any, store: state.PairStore,
                      today: _dt.date, edgar: Optional[EdgarClient] = None,
                      universe_rows: Optional[Sequence[universes.UniverseRecord]] = None) -> dict:
@@ -411,7 +643,10 @@ def run_open_entries(args: argparse.Namespace, *, client: Any, store: state.Pair
     if edgar is None:
         edgar = _edgar_client(str(args.state_dir))
     if universe_rows is None:
-        universe_rows = _universes(str(args.state_dir), today, edgar)
+        # Production path: fast prep-cache scan.  Never falls back to the
+        # slow full universe/SIC scan after the open.
+        return run_open_entries_fast(args, client=client, store=store,
+                                     today=today, edgar=edgar)
     candidates = _scan_long_candidates(client, universe_rows, today, edgar)
     summary: dict[str, Any] = {"candidates": len(candidates), "opened": [], "skipped": []}
     if not candidates:
@@ -524,6 +759,28 @@ def _entry_spread_atr(client: Any, long_symbol: str, short_symbol: str,
 
 
 # ---------------------------------------------------------------------------
+# prep  (08:30 ET, pre-market prep cache)
+# ---------------------------------------------------------------------------
+def run_prep(args: argparse.Namespace, *, client: Any, store: state.PairStore,
+             today: _dt.date, edgar: Optional[EdgarClient] = None,
+             universe_rows: Optional[Sequence[universes.UniverseRecord]] = None) -> dict:
+    """Build the pre-market prep cache.  Never places orders, never trades."""
+    started = time.monotonic()
+    log.info("prep: building prep cache for %s (dry_run=%s)", _iso(today), bool(args.dry_run))
+    if edgar is None:
+        edgar = _edgar_client(str(args.state_dir))
+    payload = prep_mod.build_prep_payload(
+        client, str(args.state_dir), today=today, edgar=edgar,
+        universe_rows=universe_rows, log=log.info)
+    path = prep_mod.write_prep(str(args.state_dir), payload)
+    elapsed = time.monotonic() - started
+    log.info("prep: wrote %s (%s symbols) in %.2fs", path,
+             len(payload.get("symbols") or ()), elapsed)
+    return {"path": str(path), "symbols": len(payload.get("symbols") or ()),
+            "elapsed_s": elapsed, "orders": 0}
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def add_common_flags(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -550,7 +807,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (
             (AFTER_CLOSE, "mark exits at the close (~16:15 ET weekdays)"),
             (OPEN_EXITS, "close marked/stop/target/day-15 pairs at the open (~09:30:15 ET weekdays)"),
-            (OPEN_ENTRIES, "scan and open new pairs (~09:31:00 ET weekdays)")):
+            (OPEN_ENTRIES, "scan and open new pairs (~09:31:00 ET weekdays)"),
+            (PREP, "build the pre-market prep cache (~08:30 ET weekdays)")):
         child = sub.add_parser(name, help=help_text)
         add_common_flags(child)
     return parser
@@ -583,6 +841,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             run_open_exits(args, client=client, store=store, today=today)
         elif args.command == OPEN_ENTRIES:
             run_open_entries(args, client=client, store=store, today=today)
+        elif args.command == PREP:
+            run_prep(args, client=client, store=store, today=today)
         else:                                   # pragma: no cover - argparse guards this
             parser.error(f"unknown command {args.command!r}")
     except A.PaperOnlyError as exc:

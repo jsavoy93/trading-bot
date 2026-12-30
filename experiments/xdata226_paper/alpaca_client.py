@@ -455,6 +455,57 @@ class AlpacaPaperClient:
         bars = ((page or {}).get("bars") or {}).get(str(symbol).upper(), [])
         return bars if isinstance(bars, list) else []
 
+    def daily_bars_multi(self, symbols: Sequence[str], *, days: int = 30,
+                         end: Optional[str] = None) -> dict:
+        """ADDITIVE batched helper: multi-symbol /v2/stocks/bars.
+
+        One request per call (the caller chunks); returns
+        ``{SYMBOL: [bar, ...]}``.  Symbols with no bars map to ``[]``.
+        Same params/semantics as ``daily_bars`` (one day per symbol, oldest
+        first, ``adjustment=raw``).
+        """
+        syms = [str(s).strip().upper() for s in symbols if str(s).strip()]
+        if not syms:
+            return {}
+        page = self._data_get("/v2/stocks/bars", self._data_params({
+            "symbols": ",".join(syms),
+            "timeframe": "1Day",
+            "limit": int(days),
+            "end": end,
+            "adjustment": "raw",
+        }))
+        bars = (page or {}).get("bars") or {}
+        out: dict = {}
+        for sym in syms:
+            got = bars.get(sym) or []
+            out[sym] = got if isinstance(got, list) else []
+        return out
+
+    def assets_list(self) -> dict:
+        """ADDITIVE helper: /v2/assets -> {SYMBOL: asset} (active assets).
+
+        Used by the pre-market prep pass to read shortable /
+        easy_to_borrow for the whole universe in one request instead of
+        one call per symbol.  Returns {} on any failure so the caller can
+        fall back to per-symbol ``asset_flags``.
+        """
+        try:
+            res = self._request("GET", "/v2/assets",
+                                {"status": "active", "asset_class": "us_equity"})
+            if res.status >= 400:
+                return {}
+            rows = res.json()
+        except Exception:
+            return {}
+        out: dict = {}
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            if sym:
+                out[sym] = row
+        return out
+
 
 # ---------------------------------------------------------------------------
 # Paired execution
